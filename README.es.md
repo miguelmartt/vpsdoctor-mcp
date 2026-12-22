@@ -4,7 +4,7 @@
 
 Un servidor [MCP](https://modelcontextprotocol.io) para cuidar de un VPS con Linux desde Claude Code, Claude Desktop, Cursor o cualquier otro cliente MCP. Funciona por SSH y no deja nada en marcha en el servidor.
 
-Preguntas «¿cómo va el servidor?» y te dice primero lo que necesita atención: un servicio parado, un disco que se llena, un certificado a punto de caducar, una copia de seguridad que no se hizo. Preguntas por qué, y lee los logs. Le pides que reinicie nginx, y no pasa nada hasta que dices que sí.
+Preguntas «¿cómo va el servidor?» y te dice primero lo que necesita atención: un servicio parado, un disco que se llena, un certificado a punto de caducar, una copia de seguridad que no se hizo. Preguntas por qué, y lee los logs. Le pides que reinicie nginx, y antes te pide que lo confirmes.
 
 ## Por qué es seguro
 
@@ -13,8 +13,8 @@ Un cliente de IA con una consola en tu servidor puede hacer cualquier cosa, incl
 - **Un conjunto cerrado de scripts.** En el servidor solo puede ejecutar los scripts de bash de [`scripts/`](https://github.com/miguelmartt/vpsdoctor-mcp/tree/main/scripts). Los instalas tú, y ninguno acepta un comando como argumento.
 - **Una clave que no abre nada más.** Su clave SSH está atada a un programa pequeño que solo deja pasar esos scripts: ni consola, ni copia de ficheros, ni túneles.
 - **Un usuario sin privilegios.** Puede ejecutar esos scripts como root gracias a una regla de `sudo` que los enumera uno a uno, y nada más.
-- **Tú confirmas cada cambio.** Solo hay dos: reiniciar un servicio y desbanear una IP. [Así funciona](#confirmar-un-cambio).
-- **Una lista de servicios en cada lado.** Tu ordenador y el servidor tienen cada uno su lista de lo que se puede consultar y reiniciar, y tienen que coincidir.
+- **Cada cambio lleva una confirmación.** Solo hay dos: reiniciar un servicio y desbanear una IP. Si tu cliente puede mostrarte una pregunta, solo tú puedes contestarla; si no puede, hacen falta dos llamadas, y el modelo tiene que preguntarte entre una y otra. [Así funciona](#confirmar-un-cambio).
+- **Una lista de servicios en cada lado.** Para leer los logs de un servicio o reiniciarlo, tiene que estar en las dos: la de tu ordenador y la del servidor.
 
 ## Qué hace
 
@@ -46,8 +46,8 @@ Instala el programa con [uv](https://docs.astral.sh/uv/getting-started/installat
 uv tool install git+https://github.com/miguelmartt/vpsdoctor-mcp@v0.3.0
 ssh-keygen -t ed25519 -f "$HOME/.ssh/vpsdoctor-mcp"
 vpsdoctor-mcp scripts
-cp "$HOME/.ssh/vpsdoctor-mcp.pub" vpsdoctor-scripts/key.pub
-scp -r vpsdoctor-scripts tu-usuario@tu-vps:
+cp "$HOME/.ssh/vpsdoctor-mcp.pub" vpsdoctor-scripts-0.3.0/key.pub
+scp -r vpsdoctor-scripts-0.3.0 tu-usuario@tu-vps:
 ```
 
 Cuando `ssh-keygen` pida una contraseña para la clave, pulsa Intro: el programa la usa solo, sin nadie delante para escribirla.
@@ -57,11 +57,11 @@ Cuando `ssh-keygen` pida una contraseña para la clave, pulsa Intro: el programa
 Lee `install.sh`, ejecútalo como root y apunta de qué servicios quieres cuidar:
 
 ```bash
-sudo bash vpsdoctor-scripts/install.sh --public-key-file vpsdoctor-scripts/key.pub
+sudo bash vpsdoctor-scripts-0.3.0/install.sh --public-key-file vpsdoctor-scripts-0.3.0/key.pub
 sudo nano /opt/vpsdoctor-mcp/allowed_services.conf
 ```
 
-`install.sh` crea el usuario `vpsdoctor-mcp`, deja los scripts en `/opt/vpsdoctor-mcp`, escribe la regla de `sudo`, da paso a tu clave y comprueba que todo funciona. Después puedes borrar `vpsdoctor-scripts` del servidor. En `allowed_services.conf` va un servicio por línea: `nginx`, `docker:web` si es un contenedor, o `postgresql read-only` si no se debe reiniciar nunca.
+`install.sh` crea el usuario `vpsdoctor-mcp`, deja los scripts en `/opt/vpsdoctor-mcp`, escribe la regla de `sudo`, da paso a tu clave y comprueba que todo funciona. Después puedes borrar `vpsdoctor-scripts-0.3.0`, allí y en tu ordenador. En `allowed_services.conf` va un servicio por línea: `nginx`, `docker:web` si es un contenedor, o `postgresql read-only` si no se debe reiniciar nunca.
 
 Si quieres que vigile tu última copia de seguridad, certificados que no sean de Let's Encrypt o los logs de tus propios programas, copia `config.sh.example` como `config.sh` en esa carpeta y rellénalo.
 
@@ -82,15 +82,17 @@ Y pruébalos:
 vpsdoctor-mcp --env-file vps.env check
 ```
 
-La primera vez te enseña la huella del servidor, para que la compares con la que mostró `install.sh`. Después comprueba la conexión, los scripts, la clave y los servicios, y dice cómo arreglar lo que esté mal.
+Si tu ordenador todavía no conoce el servidor, te enseña su huella, para que la compares con la que mostró `install.sh`. Después comprueba la conexión, los scripts, la clave y los servicios, y dice cómo arreglar lo que esté mal.
 
 ### 4. Tu cliente de IA
 
 En Claude Code:
 
 ```bash
-claude mcp add --scope user vpsdoctor -- vpsdoctor-mcp --env-file /ruta/completa/vps.env
+claude mcp add --scope user vpsdoctor '--' vpsdoctor-mcp --env-file /ruta/completa/vps.env
 ```
+
+Las comillas son por PowerShell, que puede comerse un `--` suelto.
 
 En Claude Desktop, Cursor y otros clientes con un fichero JSON:
 
@@ -118,7 +120,7 @@ Para aceptar cambios solo desde clientes que puedan preguntarte, pon `VPS_CONFIR
 
 | Variable | Por defecto | Qué es |
 |---|---|---|
-| `VPS_HOST` | obligatoria | La dirección del servidor |
+| `VPS_HOST` | obligatoria | La dirección del servidor: un nombre o una IP, no un alias de `~/.ssh/config` |
 | `VPS_USER` | obligatoria | `vpsdoctor-mcp`, el usuario que crea `install.sh` |
 | `VPS_SSH_KEY_PATH` | obligatoria | Su clave privada, en tu ordenador |
 | `ALLOWED_SERVICES` | `nginx` | Los servicios que puede consultar y reiniciar, separados por comas |
@@ -131,6 +133,8 @@ Para aceptar cambios solo desde clientes que puedan preguntarte, pon `VPS_CONFIR
 | `SSH_CONNECT_TIMEOUT` | `10` | Segundos que espera la conexión |
 | `COMMAND_TIMEOUT` | `20` | Segundos que espera a un script. Los lentos tienen más |
 | `VPS_SERVERS` | ninguno | Los nombres de tus servidores, si tienes varios |
+
+Una variable vacía cuenta como si no estuviera, menos en las dos listas de servicios, donde significa ninguno. Si una variable está en el fichero y en el entorno, gana la del entorno.
 
 ### Varios servidores
 
@@ -163,11 +167,11 @@ Actualiza el programa y, después, los scripts del servidor:
 ```bash
 uv tool install --force git+https://github.com/miguelmartt/vpsdoctor-mcp@v0.3.0
 vpsdoctor-mcp scripts
-scp -r vpsdoctor-scripts tu-usuario@tu-vps:
-ssh -t tu-usuario@tu-vps "sudo bash vpsdoctor-scripts/install.sh"
+scp -r vpsdoctor-scripts-0.3.0 tu-usuario@tu-vps:
+ssh -t tu-usuario@tu-vps "sudo bash vpsdoctor-scripts-0.3.0/install.sh"
 ```
 
-`install.sh` conserva tu clave, tus servicios y tu `config.sh`. Si vienes de la 0.2.1, lee antes [qué cambia](https://github.com/miguelmartt/vpsdoctor-mcp/blob/main/CHANGELOG.md) (en inglés).
+`install.sh` conserva tu clave, tus servicios y tu `config.sh`. `vpsdoctor-mcp check` te dice si los dos lados tienen la misma versión. Si vienes de la 0.2.1, lee antes [qué cambia](https://github.com/miguelmartt/vpsdoctor-mcp/blob/main/CHANGELOG.md) (en inglés).
 
 ## Desinstalar
 

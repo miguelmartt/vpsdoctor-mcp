@@ -19,7 +19,11 @@ program and also the scripts on the server: the README explains how, under
   that change.
 - **The SSH key only runs the scripts.** Until now it could run any command as
   its user, and even rewrite its own `authorized_keys`. If you used that key
-  for something else, give that its own.
+  for something else, give that its own. `install.sh` also stops whatever the
+  old key could have left in that account to come back (other keys, start-up
+  files, a crontab, running processes) and says what it has found. If somebody
+  else may have had the key, delete it from `authorized_keys` and install a new
+  one.
 - **The `sudo` rule lists the scripts one by one.** It used to cover any `.sh`
   file in the folder. If you added one of your own, put it next to `install.sh`
   and run it again; the installer warns about the ones left out.
@@ -76,7 +80,10 @@ old scripts, and 0.2.1 works with the new ones.
 - A backup whose marker file did not exist looked the same as not having set one.
 - The scripts depended on the language of the server.
 - An empty variable, such as `VPS_PORT=""`, ended in a Python error. Now empty
-  means not set, and all the wrong settings are listed at once.
+  means not set, except in the lists of services, where it means none, and all
+  the wrong settings are listed at once.
+- One line of `known_hosts` that paramiko does not understand, like that of a
+  certificate authority, no longer breaks every tool.
 - The README recommended trusting whatever key `ssh-keyscan` returned. `check`
   shows the fingerprint, to compare it with the one `install.sh` prints.
 

@@ -3,12 +3,14 @@
 import ipaddress
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from vpsdoctor_mcp import __version__
+from vpsdoctor_mcp.config import SETTINGS
 from vpsdoctor_mcp.server import build_server
 
 from .test_server import SERVER, talk
@@ -28,14 +30,8 @@ def test_the_version_is_the_same_everywhere():
     assert re.search(r"^## \[(.+?)\]", read("CHANGELOG.md"), re.M)[1] == __version__
 
 
-def settings_in_the_code():
-    name = r'"((?:VPS|SSH|COMMAND|SCRIPTS|ALLOWED|READ)_[A-Z_]+)"'
-    return set(re.findall(name, read("src/vpsdoctor_mcp/config.py")))
-
-
 def test_every_setting_is_documented():
-    settings = settings_in_the_code()
-    assert len(settings) == 13
+    settings = set(SETTINGS)
     package = json.loads(read("server.json"))["packages"][0]
     assert {variable["name"] for variable in package["environmentVariables"]} == settings
     for document in (".env.example", "README.md", "README.es.md"):
@@ -73,6 +69,8 @@ def test_links_and_versions(name):
         else:  # PyPI shows the README too, and there a relative link goes nowhere
             assert link.startswith("https://"), link
     assert set(re.findall(r"vpsdoctor-mcp@(v[\d.]+)", text)) <= {f"v{__version__}"}
+    folders = set(re.findall(r"vpsdoctor-scripts[\w.-]*", text))
+    assert folders <= {f"vpsdoctor-scripts-{__version__}"}
 
 
 def test_both_readmes_have_the_same_parts():
@@ -93,11 +91,12 @@ def test_the_registry_can_check_who_owns_the_package():
 
 def test_there_are_no_real_addresses():
     """Only private addresses and the ones kept for documentation, like 203.0.113.7."""
-    listed = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+    git = shutil.which("git")
+    listed = git and subprocess.run(
+        [git, "ls-files", "--cached", "--others", "--exclude-standard"],
         cwd=ROOT, capture_output=True, text=True,
     )  # fmt: skip
-    if listed.returncode:
+    if not listed or listed.returncode:
         pytest.skip("not a clone of the repository")
     for name in listed.stdout.split():
         if not (ROOT / name).is_file():
