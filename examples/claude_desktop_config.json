@@ -3,11 +3,9 @@
     "vpsdoctor": {
       "command": "vpsdoctor-mcp",
       "env": {
-        "VPS_HOST": "your-vps-ip-or-hostname",
-        "VPS_PORT": "22",
+        "VPS_HOST": "your-vps",
         "VPS_USER": "vpsdoctor-mcp",
-        "VPS_SSH_KEY_PATH": "/absolute/path/to/vpsdoctor-mcp-key",
-        "SCRIPTS_DIR": "/opt/vpsdoctor-mcp",
+        "VPS_SSH_KEY_PATH": "/full/path/to/.ssh/vpsdoctor-mcp",
         "ALLOWED_SERVICES": "nginx,mariadb"
       }
     }

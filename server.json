@@ -1,0 +1,96 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.miguelmartt/vpsdoctor-mcp",
+  "title": "VPS doctor",
+  "description": "Look after a Linux VPS over SSH: status, logs, updates, attacks and confirmed restarts.",
+  "version": "0.3.0",
+  "websiteUrl": "https://github.com/miguelmartt/vpsdoctor-mcp#readme",
+  "repository": {
+    "url": "https://github.com/miguelmartt/vpsdoctor-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "vpsdoctor-mcp",
+      "version": "0.3.0",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        {
+          "name": "VPS_HOST",
+          "description": "Address of the server. Run install.sh there first: the README explains how",
+          "isRequired": true,
+          "placeholder": "vps.example.com"
+        },
+        {
+          "name": "VPS_USER",
+          "description": "The user that install.sh creates on the server",
+          "isRequired": true,
+          "default": "vpsdoctor-mcp"
+        },
+        {
+          "name": "VPS_SSH_KEY_PATH",
+          "description": "The private key of that user on this computer, without a passphrase",
+          "isRequired": true,
+          "format": "filepath",
+          "placeholder": "~/.ssh/vpsdoctor-mcp"
+        },
+        {
+          "name": "ALLOWED_SERVICES",
+          "description": "Services it can look at and restart, separated by commas. docker:web is a container",
+          "default": "nginx"
+        },
+        {
+          "name": "READ_ONLY_SERVICES",
+          "description": "Services it can look at but never restart, separated by commas"
+        },
+        {
+          "name": "VPS_READ_ONLY",
+          "description": "true to leave out everything that changes the server",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "VPS_CONFIRM",
+          "description": "person: only change the server from clients that can ask the person directly. auto: with the rest, two calls and a one-time code",
+          "choices": ["auto", "person"],
+          "default": "auto"
+        },
+        {
+          "name": "VPS_PORT",
+          "description": "SSH port",
+          "format": "number",
+          "default": "22"
+        },
+        {
+          "name": "VPS_KNOWN_HOSTS",
+          "description": "File with the keys of the servers this computer knows. By default, the one of your user",
+          "format": "filepath",
+          "placeholder": "~/.ssh/known_hosts"
+        },
+        {
+          "name": "SCRIPTS_DIR",
+          "description": "Folder of the scripts on the server",
+          "default": "/opt/vpsdoctor-mcp"
+        },
+        {
+          "name": "SSH_CONNECT_TIMEOUT",
+          "description": "Seconds to wait for a connection",
+          "format": "number",
+          "default": "10"
+        },
+        {
+          "name": "COMMAND_TIMEOUT",
+          "description": "Seconds to wait for a script. The slow ones have their own, longer time",
+          "format": "number",
+          "default": "20"
+        },
+        {
+          "name": "VPS_SERVERS",
+          "description": "Names of several servers, separated by commas: web,db reads VPS_HOST_WEB and VPS_HOST_DB"
+        }
+      ]
+    }
+  ]
+}
