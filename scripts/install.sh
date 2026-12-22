@@ -112,25 +112,35 @@ if [[ ($SVC_USER == vpsdoctor-mcp || $comment == vpsdoctor-mcp) && $home == */"$
   usermod --shell /bin/sh --password '*' "$SVC_USER"
   # Its home belongs to root and only has the keys, so nothing in it changes but with this installer.
   # Up to 0.2.1 the key could run commands as this user, and leave there something to come back, like
-  # a second file of keys or variables that sshd loads. Scheduled jobs and running programs stop too.
+  # a second file of keys or variables that sshd loads.
   [[ ! -L $home ]] || die "$home is a symbolic link, and it has to be a folder"
   mkdir -p "$home"
   chown root:root "$home" && chmod 755 "$home"
   put_aside() {
     [[ -n ${aside:-} ]] || aside=$(mktemp -d "$home/set-aside-XXXXXX")
-    mv "$1" "$aside/"
-    set_aside+=("${1##*/}")
+    local name=${1##*/}
+    while [[ -e $aside/$name || -L $aside/$name ]]; do name+=.2; done
+    mv "$1" "$aside/$name"
+    set_aside+=("$name")
   }
-  if crontab -l -u "$SVC_USER" >"$work/crontab" 2>/dev/null; then
-    put_aside "$work/crontab"
-    crontab -r -u "$SVC_USER"
-  fi
-  for job in $(atq 2>/dev/null | awk -v user="$SVC_USER" '$NF == user {print $1}'); do
-    at -c "$job" >"$work/at-job-$job" && put_aside "$work/at-job-$job"
-    atrm "$job"
-  done
-  loginctl disable-linger "$SVC_USER" 2>/dev/null || rm -f "/var/lib/systemd/linger/$SVC_USER"
-  pkill -KILL -u "$SVC_USER" 2>/dev/null || true
+  # Its programs first: one of them could put a scheduled job back as soon as it is taken away. With
+  # -U too, because crontab and at turn into root, and only the real user says who started them.
+  stop_everything() {
+    for _ in {1..20}; do
+      pkill -KILL -u "$SVC_USER" 2>/dev/null || pkill -KILL -U "$SVC_USER" 2>/dev/null || break
+      sleep 0.1
+    done
+    if crontab -l -u "$SVC_USER" >"$work/crontab" 2>/dev/null; then
+      put_aside "$work/crontab"
+      crontab -r -u "$SVC_USER"
+    fi
+    for job in $(atq 2>/dev/null | awk -v user="$SVC_USER" '$NF == user {print $1}'); do
+      at -c "$job" >"$work/at-job-$job" && put_aside "$work/at-job-$job"
+      atrm "$job" || true
+    done
+    loginctl disable-linger "$SVC_USER" 2>/dev/null || rm -f "/var/lib/systemd/linger/$SVC_USER"
+  }
+  stop_everything
   chown -hR root:root "$home"
   shopt -s nullglob dotglob
   for file in "$home"/*; do
@@ -145,7 +155,11 @@ if [[ ($SVC_USER == vpsdoctor-mcp || $comment == vpsdoctor-mcp) && $home == */"$
   done
   install -d -m 755 "$ssh_dir"
   for file in "$ssh_dir"/*; do
-    if [[ -L $file || ! -f $file || ! ${file##*/} =~ ^(authorized_keys|id_ed25519(\.pub)?)$ ]]; then put_aside "$file"; fi
+    if [[ -f $file && ! -L $file && ${file##*/} =~ ^(authorized_keys|id_ed25519(\.pub)?)$ ]]; then
+      chmod go-w "$file"
+    else
+      put_aside "$file"
+    fi
   done
   shopt -u nullglob dotglob
 else
@@ -255,6 +269,7 @@ fi
 in_home tee "$ssh_dir/authorized_keys.new" <"$work/authorized_keys" >/dev/null
 in_home chmod "$mode" "$ssh_dir/authorized_keys.new"
 in_home mv -f "$ssh_dir/authorized_keys.new" "$ssh_dir/authorized_keys"
+if $dedicated; then stop_everything; fi # until now, the key of 0.2.1 could still come in and run something
 if command -v restorecon >/dev/null; then restorecon -R "$ssh_dir" "$SCRIPTS_DIR" 2>/dev/null || true; fi
 
 # --- does it work? ---
@@ -308,7 +323,8 @@ if ((others)); then
 fi
 if ((${#set_aside[@]})); then
   echo
-  echo "WARNING: $SVC_USER had these, and install.sh had not put them there: ${set_aside[*]}"
+  # %q, because whoever chose the names could hide this with the codes that move the cursor.
+  echo "WARNING: $SVC_USER had these, and install.sh had not put them there:$(printf ' %q' "${set_aside[@]}")"
   echo "They are in $aside now, where they do nothing. If you don't know where they come"
   echo "from, somebody else has used the key: read them, delete it from $ssh_dir/authorized_keys"
   echo "and run install.sh again with a new one."

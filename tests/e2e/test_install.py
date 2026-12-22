@@ -214,8 +214,20 @@ def test_updating_takes_away_what_the_old_key_could_leave(new_vps, tmp_path):
         ln -s /etc/shadow .ssh/authorized_keys.new
         echo '@daily id' | crontab -u vpsdoctor-mcp -
         echo id | runuser -u vpsdoctor-mcp -- at noon tomorrow
+        mkdir config && echo one > .ssh/config && echo another > crontab
+        touch "$(printf '\\033[2Jhidden')" && chmod 666 .ssh/id_ed25519.pub
         chown -hR vpsdoctor-mcp: .
-        systemd-run --uid=vpsdoctor-mcp sleep 600
+        """
+    )
+    # A program that puts its crontab back all the time. One starts now, and another one halfway
+    # through install.sh, when it calls visudo, like somebody who comes in with the old key.
+    vps.run(
+        r"""
+        mv /usr/sbin/visudo /usr/sbin/visudo.real
+        printf '%s\n' '#!/bin/bash' \
+          "systemd-run --uid=vpsdoctor-mcp sh -c 'while :; do echo @daily id | crontab -; done'" \
+          'sleep 1; exec -a visudo /usr/sbin/visudo.real "$@"' > /usr/sbin/visudo
+        chmod 755 /usr/sbin/visudo && visudo --version
         """
     )
     assert "PLANTED" in vps.ssh("id")[1]
@@ -223,9 +235,17 @@ def test_updating_takes_away_what_the_old_key_could_leave(new_vps, tmp_path):
 
     output = vps.install()
 
+    vps.run('! pgrep -u vpsdoctor-mcp && ! crontab -l -u vpsdoctor-mcp && test -z "$(atq)"')
+    vps.run("! test -e /var/lib/systemd/linger/vpsdoctor-mcp")
     found = "crontab at-job-1 .bashrc .config .pam_environment authorized_keys.new authorized_keys2"
+    found += r" config config.2 crontab.2 crontab.2.2 $'\E[2Jhidden'"
     said = re.search(r"had these, and install.sh had not put them there: (.*)", output)[1]
     assert sorted(said.split()) == sorted(found.split())
+    assert "\x1b" not in output
+    kept = vps.run(
+        "cd /home/vpsdoctor-mcp/set-aside-* && cat config.2 crontab.2 crontab crontab.2.2"
+    )
+    assert kept.split("\n") == ["one", "another", "@daily id", "@daily id", ""]
     assert "had 2 key(s) that install.sh had not put there" in output
     left = vps.run("ls -A /home/vpsdoctor-mcp /home/vpsdoctor-mcp/.ssh").split()
     left = [name for name in left if not name.startswith(("set-aside-", "/"))]
@@ -237,8 +257,8 @@ def test_updating_takes_away_what_the_old_key_could_leave(new_vps, tmp_path):
     with pytest.raises(VpsError, match="authentication failed"):
         vps.ssh("id", key_path=hidden)
     vps.run("grep -q ^root: /etc/shadow && ! grep -q gate.sh /etc/shadow")
-    vps.run('! pgrep -u vpsdoctor-mcp && ! crontab -l -u vpsdoctor-mcp && test -z "$(atq)"')
-    vps.run("! test -e /var/lib/systemd/linger/vpsdoctor-mcp")
+    assert vps.run("stat -c %a /home/vpsdoctor-mcp/.ssh/id_ed25519.pub") == "644\n"
+    vps.run("mv /usr/sbin/visudo.real /usr/sbin/visudo")
     assert "WARNING" not in vps.install()
 
 
