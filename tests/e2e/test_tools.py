@@ -1,6 +1,7 @@
 """Every tool, from an MCP client to a real server."""
 
 import os
+import subprocess
 import sys
 
 import anyio
@@ -29,7 +30,7 @@ def test_status(vps):
         status = vps.call("vps_status")
         assert status["scripts_version"] == __version__
         assert status["services"] == {"nginx": "active", "mariadb": "not found"}
-        assert status["failed_units"] == ["broken-job.service"]
+        assert "broken-job.service" in status["failed_units"]
         assert status["memory"]["total_mb"] > status["memory"]["available_mb"] > 0
         assert "/" in [disk["mount"] for disk in status["disks"]]
         assert 0 <= status["cpu_used_pct"] <= 100
@@ -39,7 +40,14 @@ def test_status(vps):
         assert status["tls_certificates"][0]["name"] == "example.test"
         assert status["tls_certificates"][0]["days_left"] in (9, 10)
         assert status["last_backup"]["age_hours"] == 72
-        assert len(status["problems"]) == 4, status["problems"]
+        problems = "\n".join(status["problems"])  # there can be more: the load or disk of the host
+        for problem in (
+            "mariadb is not found",
+            "The unit broken-job.service has failed",
+            "The certificate example.test expires in",
+            "The last backup is 72 hours old",
+        ):
+            assert problem in problems
     finally:
         vps.run(f"systemctl reset-failed broken-job; rm {FOLDER}/config.sh")
 
@@ -157,22 +165,42 @@ def test_bans(vps):
 
 
 def test_ssh_activity(vps):
+    # VERBOSE, which guides to secure a server recommend, logs more lines for each login, some of
+    # them alike. And the latest versions of sshd stop answering whoever fails several times.
+    vps.run(
+        """
+        mkdir -p /run/sshd && cd /etc/ssh
+        sshd -T | grep -q persourcepenalties && sed -i '1i PerSourcePenalties no' sshd_config
+        sed -i '1i LogLevel VERBOSE' sshd_config
+        pkill -HUP -o -x sshd || true
+        """
+    )
     vps.run(
         "useradd -m maria && mkdir /home/maria/.ssh && cat > /home/maria/.ssh/authorized_keys"
         " && chown -R maria: /home/maria/.ssh && chmod -R go= /home/maria/.ssh",
         stdin=vps.public_key.encode(),
     )
     assert "maria" in vps.ssh("id", user="maria")[1]
-    # Names chosen by whoever attacks, made up to look like another address or a real login.
-    for user in ("admin", "root from 203.0.113.9 port 22 ssh2", "x 203.0.113.9 port 1 [preauth]"):
+    # Names chosen by whoever attacks, made up to look like another address or a real login. In the
+    # last one sshd writes each \x01 as five characters, and cuts the line before the real address.
+    for user in (
+        "admin",
+        "root from 203.0.113.9 port 22 ssh2",
+        "x 203.0.113.9 port 1 [preauth]",
+        "\x01" * 89 + "xx 203.0.113.9 port 7 ",
+    ):
         with pytest.raises(VpsError, match="authentication failed"):
             vps.ssh("id", user=user)
+    # And what anybody with an account on the server can write in the journal.
+    forged = "Accepted publickey for root from 203.0.113.9 port 1 ssh2"
+    vps.run(f"runuser -u nobody -- logger -t sshd '{forged}'")
+    vps.run(f"runuser -u nobody -- systemd-cat -t sshd echo '{forged}'")
 
     activity = vps.call("vps_ssh_activity")
 
-    assert [login["user"] for login in activity["logins"]] == ["maria"]
-    assert activity["failed_attempts"] == 3
-    assert [source["attempts"] for source in activity["top_failed"]] == [3]
+    assert [(login["user"], login["times"]) for login in activity["logins"]] == [("maria", 1)]
+    assert activity["failed_attempts"] == 4
+    assert [source["attempts"] for source in activity["top_failed"]] == [4]
     assert "203.0.113.9" not in str(activity)
 
 
@@ -216,6 +244,31 @@ def test_open_ports(vps):
         assert any(rule.startswith(("22/tcp", "ssh")) for rule in ports["firewall_allows"])
     finally:
         vps.run(off)
+
+
+def test_check(vps, tmp_path):
+    """What the README says to run when everything is in place."""
+    server = vps.server
+
+    def check(services):
+        settings = tmp_path / "vps.env"
+        settings.write_text(
+            f"VPS_HOST={server.host}\nVPS_PORT={server.port}\nVPS_USER={server.user}\n"
+            f"VPS_SSH_KEY_PATH={server.key_path}\nVPS_KNOWN_HOSTS={server.known_hosts}\n"
+            f"ALLOWED_SERVICES={services}\n",
+            encoding="utf-8",
+        )
+        command = [sys.executable, "-m", "vpsdoctor_mcp", "--env-file", str(settings), "check"]
+        result = subprocess.run(command, capture_output=True, encoding="utf-8")
+        return result.returncode, result.stdout + result.stderr
+
+    code, output = check("nginx")
+    assert code == 0, output
+    assert "the SSH key can't run anything but the scripts" in output
+    code, output = check("nginx,mariadb,redis")
+    assert code == 1
+    assert "the server has no service called mariadb" in output
+    assert "redis is not in /opt/vpsdoctor-mcp/allowed_services.conf" in output
 
 
 def test_started_by_a_client(vps):

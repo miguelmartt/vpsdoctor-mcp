@@ -5,25 +5,30 @@ set -uo pipefail
 # shellcheck source=scripts/lib/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-# Only what the SSH service itself logged: journald sets _SYSTEMD_UNIT from the process's cgroup, so
-# another program can't write lines that pass for sshd's. The unit is sshd on RHEL and ssh on Debian.
+# Only what a process of root logged as sshd: the kernel tells journald the user of each process, so
+# nobody without privileges can write lines that pass for sshd's. The unit would be the obvious
+# filter, but on a busy server journald sometimes finds out too late, once the process has ended.
 #
 # A client chooses the user name it tries, so the address of a failed attempt is read from the end of
-# the line, which a made-up name can't reach. An accepted name is a real account: no spaces in it.
+# the line, which a made-up name can't reach. Except in the lines of 500 characters, which is where
+# sshd cuts them: those may have lost their end. An accepted name is that of a real account.
 # Each attempt logs several lines; the address and the port together identify it.
 summary=$(
-  journalctl _SYSTEMD_UNIT=sshd.service _SYSTEMD_UNIT=ssh.service --since "24 hours ago" \
+  journalctl _UID=0 SYSLOG_IDENTIFIER=sshd SYSLOG_IDENTIFIER=sshd-session --since "24 hours ago" \
     --no-pager --no-hostname -o short-iso -q 2>/dev/null | awk -v own="${SUDO_USER:-}" '
     { time = $1; message = $0; sub(/^[^ ]+ [^ ]+: /, "", message) }
-    message ~ /^Accepted / {
-      split(message, word, " ")
-      if (word[4] == own) next # the connections of this same tool
-      login = word[4] " " word[6] " " word[2]
+    message ~ /^Accepted [^ ]+ for / && match(message, / from [^ ]+ port [0-9]+ ssh2/) {
+      split(message, word, " "); split(substr(message, RSTART), address, " ")
+      start = length("Accepted " word[2] " for ") + 1
+      user = substr(message, start, RSTART - start)
+      if (user == own) next # the connections of this same tool
+      login = address[2] " " word[2] " " user
       times[login]++; last[login] = time
       next
     }
+    length(message) < 500 &&
     message ~ /^(Failed |Invalid user |(Connection (closed|reset) by|Disconnected from) (authenticating|invalid) user )/ &&
-    match(message, /[0-9a-fA-F:.]+ port [0-9]+( ssh2)?( \[preauth\])?$/) {
+    match(message, /[^ ]+ port [0-9]+( ssh2)?( \[preauth\])?$/) {
       split(substr(message, RSTART), word, " ")
       if (seen[word[1], word[3]]++) next
       failed++; attempts[word[1]]++
@@ -37,7 +42,7 @@ summary=$(
 )
 
 logins=""
-while read -r _ last times user ip method; do
+while read -r _ last times ip method user; do
   is_uint "$times" || continue
   logins+="{\"user\":$(json_str "$user"),\"ip\":$(json_str "$ip"),\"method\":$(json_str "$method"),\"times\":$times,\"last\":$(json_str "$last")},"
 done < <(grep '^login ' <<<"$summary" | sort -k2,2r | head -20)

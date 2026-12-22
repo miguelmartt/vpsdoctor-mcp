@@ -6,7 +6,7 @@ import subprocess
 import paramiko
 import pytest
 
-from vpsdoctor_mcp.ssh_client import VpsSSH
+from vpsdoctor_mcp.ssh_client import VpsError, VpsSSH
 
 from .conftest import ROOT, SOURCE
 
@@ -56,7 +56,13 @@ def test_the_user_can_only_run_the_scripts_as_root(vps):
     assert "uid=0" not in vps.run(f"{as_user} sudo -n id", check=False)
     assert "uid=0" not in vps.run(f"{as_user} sudo -n /opt/vpsdoctor-mcp/gate.sh", check=False)
     # Nor can it change the scripts, or let another key in.
-    for path in ("/opt/vpsdoctor-mcp/snapshot.sh", "/home/vpsdoctor-mcp/.ssh/authorized_keys"):
+    home = "/home/vpsdoctor-mcp"
+    for path in (
+        "/opt/vpsdoctor-mcp/snapshot.sh",
+        f"{home}/.ssh/authorized_keys",
+        f"{home}/.ssh/authorized_keys2",
+        f"{home}/.bashrc",
+    ):
         vps.run(f"! {as_user} bash -c 'echo x >> {path}' 2>/dev/null")
     vps.run(f"! {as_user} mv /home/vpsdoctor-mcp/.ssh /home/vpsdoctor-mcp/old 2>/dev/null")
 
@@ -73,7 +79,7 @@ def test_installing_again_keeps_the_settings_and_the_key(new_vps):
     output = vps.install()
     vps.install("--public-key", vps.public_key)  # the same key again is not a second key
 
-    assert "Keeping the SSH key" in output
+    assert "Keeping the SSH keys it already has: 1" in output
     assert vps.run(f"cat {folder}/allowed_services.conf {folder}/config.sh {keys}") == before
     assert vps.ssh(STATUS)[0] == 0
 
@@ -109,7 +115,12 @@ def test_it_refuses_what_would_open_a_hole(new_vps):
         output = vps.install(*options, env=env, check=False)
         assert reason in output, (options, env)
         assert "Installed" not in output
+    vps.run(f"chmod o+w {SOURCE}/lib")
+    assert "anybody on this server can write in /root/scripts/lib" in vps.install(check=False)
+    vps.run(f"chmod o-w {SOURCE}/lib && touch {SOURCE}/My-Own.sh")
+    assert "My-Own.sh: only lowercase letters" in vps.install(check=False)
     vps.run("! test -e /opt/vpsdoctor-mcp && ! test -e /etc/sudoers.d/vpsdoctor-mcp")
+    vps.run("! id vpsdoctor-mcp")
 
 
 def test_it_warns_when_sshd_will_not_let_the_user_in(vps):
@@ -121,6 +132,9 @@ def test_it_warns_when_sshd_will_not_let_the_user_in(vps):
             ("AllowUsers root vpsdoctor-*", False),
             ("AllowGroups root", True),
             ("DenyUsers vpsdoctor-mcp", True),
+            ("PubkeyAuthentication no", True),
+            ("AuthorizedKeysFile /etc/ssh/keys/%u", True),
+            ("AuthorizedKeysFile /etc/ssh/keys/%u %h/.ssh/authorized_keys", False),
         ):
             vps.run(f"cp /root/sshd_config /etc/ssh/ && sed -i '1i {line}' /etc/ssh/sshd_config")
             output = vps.install()
@@ -130,8 +144,7 @@ def test_it_warns_when_sshd_will_not_let_the_user_in(vps):
         vps.run("cp /root/sshd_config /etc/ssh/sshd_config")
 
 
-def test_updating_a_server_with_0_2_1(new_vps):
-    vps = new_vps()
+def install_0_2_1(vps):
     old = subprocess.run(
         ["git", "-c", "core.autocrlf=false", "archive", "v0.2.1", "scripts"],
         cwd=ROOT, capture_output=True, check=True,
@@ -145,6 +158,11 @@ def test_updating_a_server_with_0_2_1(new_vps):
         file.write(vps.run("cat /home/vpsdoctor-mcp/.ssh/id_ed25519"))
     vps.run("rm /home/vpsdoctor-mcp/.ssh/id_ed25519")
     vps.run("echo nginx > /opt/vpsdoctor-mcp/allowed_services.conf")
+
+
+def test_updating_a_server_with_0_2_1(new_vps):
+    vps = new_vps()
+    install_0_2_1(vps)
 
     # This version with the old scripts: the four tools of then still work, the rest say why not.
     status = vps.call("vps_status")
@@ -167,6 +185,77 @@ def test_updating_a_server_with_0_2_1(new_vps):
     assert vps.call("vps_timers")["timers"]
     assert "uid=" not in vps.ssh("id")[1]
     vps.run("! test -e /opt/vpsdoctor-mcp/install.sh")
+
+
+def new_key(vps, folder, name):
+    """Another key: its file on this computer, and its public part."""
+    vps.run(f"ssh-keygen -q -t ed25519 -N '' -C {name} -f /root/{name}")
+    file = folder / name
+    file.write_text(vps.run(f"cat /root/{name}"), newline="\n")
+    return str(file), vps.run(f"cat /root/{name}.pub").strip()
+
+
+def test_updating_takes_away_what_the_old_key_could_leave(new_vps, tmp_path):
+    """With 0.2.1, whoever had the key could run commands as its user, and stay in other ways."""
+    vps = new_vps()
+    install_0_2_1(vps)
+    by_hand, by_hand_public = new_key(vps, tmp_path, "by-hand")
+    hidden, hidden_public = new_key(vps, tmp_path, "hidden")
+    vps.run(
+        f"""
+        cd /home/vpsdoctor-mcp
+        echo 'echo PLANTED' > .bashrc
+        echo '{by_hand_public}' >> .ssh/authorized_keys
+        echo 'environment="A=1" {hidden_public}' >> .ssh/authorized_keys
+        echo '{hidden_public}' > .ssh/authorized_keys2
+        ln -s /etc/shadow .ssh/authorized_keys.new
+        echo '@daily id' | crontab -u vpsdoctor-mcp -
+        chown -hR vpsdoctor-mcp: .
+        systemd-run --uid=vpsdoctor-mcp sleep 600
+        """
+    )
+    assert "PLANTED" in vps.ssh("id")[1]
+    assert "uid=" in vps.ssh("id", key_path=hidden)[1]
+
+    output = vps.install()
+
+    assert "had these, and install.sh had not put them there: authorized_keys" in output
+    assert "crontab" in output
+    assert "had 2 key(s) that install.sh had not put there" in output
+    for key in (vps.server.key_path, by_hand):  # a key somebody added by hand still works
+        code, answer, _ = vps.ssh(STATUS, key_path=key)
+        assert code == 0 and answer.startswith("{"), answer[:80]
+        assert vps.ssh("id", key_path=key)[:2] == (126, "")
+    with pytest.raises(VpsError, match="authentication failed"):
+        vps.ssh("id", key_path=hidden)
+    vps.run("grep -q ^root: /etc/shadow && ! grep -q gate.sh /etc/shadow")
+    vps.run("! pgrep -u vpsdoctor-mcp && ! crontab -l -u vpsdoctor-mcp")
+    assert "WARNING" not in vps.install()
+
+
+def test_an_account_that_was_already_there_keeps_its_files(new_vps, tmp_path):
+    vps = new_vps()
+    own, own_public = new_key(vps, tmp_path, "own")
+    vps.run(
+        f"""
+        useradd -m -s /bin/bash maria && cd /home/maria && install -d -o maria -m 700 .ssh
+        cp /root/own .ssh/id_ed25519 && cp /root/own.pub .ssh/id_ed25519.pub
+        echo '{own_public}' > .ssh/authorized_keys && chown -R maria: .ssh
+        """
+    )
+    look = "cd /home/maria && find . ! -name authorized_keys ! -name 'vpsdoctor-mcp*'"
+    look += " ! -path ./.ssh -printf '%p %u %m %s %t\\n' | sort; getent passwd maria"
+    before = vps.run(look)
+
+    output = vps.install(env="SVC_USER=maria")  # it creates a key, and not where hers is
+    assert "/home/maria/.ssh/vpsdoctor-mcp" in output
+    assert "has 1 more key(s), without the limits of this one" in output
+    vps.install("--public-key", vps.public_key, env="SVC_USER=maria")
+
+    assert vps.run(look) == before
+    assert "uid=" in vps.ssh("id", user="maria", key_path=own)[1]
+    assert vps.ssh(STATUS, user="maria")[0] == 0
+    assert "uid=" not in vps.ssh("id", user="maria")[1]
 
 
 def test_uninstalling_as_the_readme_says(new_vps):

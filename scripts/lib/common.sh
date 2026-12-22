@@ -128,12 +128,13 @@ read_lines() {
   json_lines="[${out%,}]"
 }
 
-# Local disks, one per line: "<size KB> <used KB> <used%> <inodes used%> <mount point>". The root is
-# asked for on its own because in a container it is an overlay, which the second list leaves out.
+# Local disks, one per line: "<size KB> <used KB> <available KB> <used%> <inodes used%> <mount point>".
+# The root is asked for on its own because in a container it is an overlay, which the second list
+# leaves out.
 local_disks() {
   {
-    timeout 10 df -k --output=size,used,pcent,ipcent,target /
-    timeout 10 df -k -l --output=size,used,pcent,ipcent,target \
+    timeout 10 df -k --output=size,used,avail,pcent,ipcent,target /
+    timeout 10 df -k -l --output=size,used,avail,pcent,ipcent,target \
       -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs
   } 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && !seen[$0]++'
 }

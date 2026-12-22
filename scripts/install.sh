@@ -71,6 +71,17 @@ while [[ $folder != / ]]; do
   fi
 done
 
+# And the same goes for the folder the scripts come from.
+open=$(find -H "$SOURCE_DIR" -maxdepth 2 ! -type l -perm -002 -print -quit)
+[[ -z $open ]] || die "anybody on this server can write in $open, and what is in there will run as root. Look at it, and then: chmod -R o-w $SOURCE_DIR"
+scripts=()
+for file in "$SOURCE_DIR"/*.sh; do
+  name=$(basename "$file")
+  case $name in install.sh | gate.sh | config.sh) continue ;; esac
+  [[ $name =~ ^[a-z0-9_]+\.sh$ ]] || die "$name: only lowercase letters, numbers and _ in the name of a script"
+  scripts+=("$name")
+done
+
 new_key=${new_key//$'\r'/}
 if [[ -n $new_key ]]; then
   [[ $new_key != *"PRIVATE KEY"* ]] || die "that is the private key, which must not leave your computer. Give the .pub file"
@@ -86,31 +97,56 @@ trap 'rm -rf "$work"' EXIT
 
 if id "$SVC_USER" >/dev/null 2>&1; then
   step "The user $SVC_USER already exists"
-  usermod --shell /bin/bash "$SVC_USER"
 else
   step "Creating the user $SVC_USER"
-  # sshd starts gate.sh with the user's shell, so it needs a real one. "*" is a password that nothing
-  # matches; a locked account ("!") can't log in with a key either on some configurations of sshd.
-  useradd --system --create-home --shell /bin/bash --password '*' --comment vpsdoctor-mcp "$SVC_USER"
+  useradd --system --create-home --comment vpsdoctor-mcp "$SVC_USER"
 fi
-home=$(getent passwd "$SVC_USER" | cut -d: -f6)
+IFS=: read -r _ _ _ _ comment home shell < <(getent passwd "$SVC_USER")
 [[ -n $home && $home != / ]] || die "the user $SVC_USER has no home directory, and its SSH key goes there"
-mkdir -p "$home"
-# A system user is only for this. An account from 1000 up may be a person's: its files stay theirs.
-dedicated=false
-(($(id -u "$SVC_USER") >= 1000)) || dedicated=true
+ssh_dir=$home/.ssh
+set_aside=()
+if [[ ($SVC_USER == vpsdoctor-mcp || $comment == vpsdoctor-mcp) && $home == */"$SVC_USER" ]]; then
+  # An account only for this. sshd starts gate.sh with the shell of the user: bash would read
+  # ~/.bashrc before, and sh reads nothing. "*" is a password that nothing matches.
+  dedicated=true
+  usermod --shell /bin/sh --password '*' "$SVC_USER"
+  # Its home belongs to root, so nothing in it changes but with this installer.
+  [[ ! -L $home ]] || die "$home is a symbolic link, and it has to be a folder"
+  mkdir -p "$home"
+  chown root:root "$home" && chmod 755 "$home"
+  # Up to 0.2.1 the key could run commands as this user. Whatever it may have left to come back, like
+  # a second file of keys, stops here, and so do the links that would make root write somewhere else.
+  pkill -KILL -u "$SVC_USER" 2>/dev/null || true
+  chown -hR root:root "$home"
+  put_aside() {
+    [[ -n ${aside:-} ]] || aside=$(mktemp -d "$home/set-aside-XXXXXX")
+    mv "$1" "$aside/"
+    set_aside+=("${1##*/}")
+  }
+  if [[ -L $ssh_dir || (-e $ssh_dir && ! -d $ssh_dir) ]]; then put_aside "$ssh_dir"; fi
+  install -d -m 755 "$ssh_dir"
+  shopt -s nullglob dotglob
+  for file in "$ssh_dir"/*; do
+    if [[ -L $file || ! -f $file || ! ${file##*/} =~ ^(authorized_keys|id_ed25519(\.pub)?)$ ]]; then put_aside "$file"; fi
+  done
+  shopt -u nullglob dotglob
+  if crontab -l -u "$SVC_USER" >"$work/crontab" 2>/dev/null; then
+    put_aside "$work/crontab"
+    crontab -r -u "$SVC_USER"
+  fi
+else
+  dedicated=false
+  echo "    It was already on this server, so its files stay as they are. An account only for this is safer"
+  # sshd needs a shell to start gate.sh with. Any will do.
+  if [[ $shell == */nologin || $shell == */false ]]; then usermod --shell /bin/sh "$SVC_USER"; fi
+fi
+# In the files of somebody else's account, root would follow any link: let that user do it.
+in_home() { if $dedicated; then "$@"; else runuser -u "$SVC_USER" -- "$@"; fi; }
 
 # --- scripts ---
 
 step "Installing the scripts in $SCRIPTS_DIR"
 install -d -o root -g root -m 755 "$SCRIPTS_DIR" "$SCRIPTS_DIR/lib"
-scripts=()
-for file in "$SOURCE_DIR"/*.sh; do
-  name=$(basename "$file")
-  case $name in install.sh | gate.sh | config.sh) continue ;; esac
-  [[ $name =~ ^[a-z0-9_]+\.sh$ ]] || die "$name: only lowercase letters, numbers and _ in the name of a script"
-  scripts+=("$name")
-done
 for name in gate.sh "${scripts[@]}"; do
   install -o root -g root -m 755 "$SOURCE_DIR/$name" "$SCRIPTS_DIR/$name"
 done
@@ -137,7 +173,8 @@ done
 
 # --- sudo ---
 
-step "Writing the sudo rule (/etc/sudoers.d/vpsdoctor-mcp)"
+step "Letting $SVC_USER run these as root (/etc/sudoers.d/vpsdoctor-mcp)"
+echo "    ${scripts[*]}"
 {
   echo "# Written by install.sh of vpsdoctor-mcp, which replaces it every time it runs."
   echo "# $SVC_USER can run these scripts as root without a password, and nothing else."
@@ -149,59 +186,61 @@ install -o root -g root -m 440 "$work/sudoers" /etc/sudoers.d/vpsdoctor-mcp
 
 # --- SSH key ---
 
-ssh_dir=$home/.ssh
-key=$ssh_dir/id_ed25519
-[[ -d $ssh_dir ]] || install -d -o "$SVC_USER" -g "$(id -g "$SVC_USER")" -m 700 "$ssh_dir"
+if $dedicated; then
+  key=$ssh_dir/id_ed25519 mode=644
+else
+  key=$ssh_dir/vpsdoctor-mcp mode=600 # id_ed25519 may be the one that person uses
+  in_home mkdir -p -m 700 "$ssh_dir"
+fi
 
 # "restrict" turns off terminals and forwarding of any kind, and "command" makes sshd run gate.sh
 # whatever the client asks for. The other prefix is the one 0.2.1 wrote, without a command: a key
-# with it could run anything as this user.
+# with it could run anything as this user. In an account only for this, every key gets the new one.
 options="restrict,command=\"$SCRIPTS_DIR/gate.sh\""
 old_options="no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding"
-managed=0 other=0
+public_key='(ssh|ecdsa|sk)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+'
+managed=0 others=0
 : >"$work/authorized_keys"
-if [[ -f $ssh_dir/authorized_keys ]]; then
+if in_home test -f "$ssh_dir/authorized_keys"; then
   while IFS= read -r line || [[ -n $line ]]; do
+    other=0
     if [[ $line == "$old_options "* ]]; then
       line="$options ${line#"$old_options "}"
     elif [[ $line =~ ^restrict,command=\"[^\"]*/gate\.sh\"\ (.*)$ ]]; then
       line="$options ${BASH_REMATCH[1]}"
     elif [[ $line =~ [^[:space:]] && $line != \#* ]]; then
-      other=$((other + 1))
+      other=1
+      # With options of its own there is no telling what it could do, so it is left as a comment.
+      if $dedicated; then
+        if [[ $line =~ ^$public_key ]]; then line="$options $line"; else line="# $line"; fi
+      fi
     fi
     if [[ $line == "$options "* ]]; then
       # The new key may already be there: it goes in below, only once.
       [[ -n $new_key && $line == *" $(cut -d' ' -f2 <<<"$new_key")"* ]] && continue
       managed=$((managed + 1))
     fi
+    others=$((others + other))
     printf '%s\n' "$line" >>"$work/authorized_keys"
-  done <"$ssh_dir/authorized_keys"
+  done < <(in_home cat "$ssh_dir/authorized_keys")
 fi
 created=false
 if [[ -n $new_key ]]; then
   step "Adding your SSH key"
   printf '%s\n' "$options $new_key" >>"$work/authorized_keys"
 elif ((managed)); then
-  step "Keeping the SSH key it already has"
+  step "Keeping the SSH keys it already has: $managed"
 else
-  if [[ ! -f $key.pub ]]; then
+  if ! in_home test -f "$key.pub"; then
     step "Creating an SSH key"
-    ssh-keygen -q -t ed25519 -N "" -C "$SVC_USER@$(uname -n)" -f "$key"
+    in_home ssh-keygen -q -t ed25519 -N "" -C "$SVC_USER@$(uname -n)" -f "$key"
   fi
   created=true
-  printf '%s\n' "$options $(<"$key.pub")" >>"$work/authorized_keys"
+  printf '%s\n' "$options $(in_home cat "$key.pub")" >>"$work/authorized_keys"
 fi
-install -m 644 "$work/authorized_keys" "$ssh_dir/authorized_keys.new"
-if $dedicated; then
-  # Everything belongs to root, so not even this user can let another key in.
-  chown root:root "$home" "$ssh_dir" "$ssh_dir/authorized_keys.new"
-  chmod 755 "$home" "$ssh_dir"
-  [[ ! -f $key ]] || { chown root:root "$key" && chmod 600 "$key"; }
-else
-  chown "$SVC_USER:" "$ssh_dir/authorized_keys.new"
-  chmod 600 "$ssh_dir/authorized_keys.new"
-fi
-mv "$ssh_dir/authorized_keys.new" "$ssh_dir/authorized_keys"
+in_home tee "$ssh_dir/authorized_keys.new" <"$work/authorized_keys" >/dev/null
+in_home chmod "$mode" "$ssh_dir/authorized_keys.new"
+in_home mv -f "$ssh_dir/authorized_keys.new" "$ssh_dir/authorized_keys"
 if command -v restorecon >/dev/null; then restorecon -R "$ssh_dir" "$SCRIPTS_DIR" 2>/dev/null || true; fi
 
 # --- does it work? ---
@@ -229,6 +268,11 @@ if grep -q '^allowusers ' <<<"$config" && ! matches allowusers "$SVC_USER"; then
 if grep -q '^allowgroups ' <<<"$config" && ! matches allowgroups "${groups[@]}"; then blocked=AllowGroups; fi
 if matches denyusers "$SVC_USER"; then blocked=DenyUsers; fi
 if matches denygroups "${groups[@]}"; then blocked=DenyGroups; fi
+if grep -q '^pubkeyauthentication no' <<<"$config"; then blocked=PubkeyAuthentication; fi
+# The files where it looks for keys can have %h and %u in them, or start from the home folder.
+files=$(sed -n 's/^authorizedkeysfile / /p' <<<"$config")
+files=${files//%h/$home} files=${files//%u/$SVC_USER}
+[[ -z $files || " $files " == *" $ssh_dir/authorized_keys "* || " $files " == *" .ssh/authorized_keys "* ]] || blocked=AuthorizedKeysFile
 
 echo
 echo "Installed: vpsdoctor-mcp $(<"$SCRIPTS_DIR/VERSION") on $(uname -n)."
@@ -238,9 +282,22 @@ if [[ -n $blocked ]]; then
   grep -rnE "^\s*$blocked\s" /etc/ssh/sshd_config /etc/ssh/sshd_config.d 2>/dev/null | sed 's/^/  /' || true
   echo "Change that line, check it with 'sshd -t' and apply it with 'systemctl reload sshd' (ssh on Debian and Ubuntu)."
 fi
-if ((other)); then
+if ((others)); then
   echo
-  echo "WARNING: $ssh_dir/authorized_keys has $other more key(s), without the limits of this one."
+  if $dedicated; then
+    echo "WARNING: $ssh_dir/authorized_keys had $others key(s) that install.sh had not put there."
+    echo "Now they can only run the scripts too, or are commented out if they had options of their own."
+    echo "If you don't know whose they are, delete them from that file."
+  else
+    echo "WARNING: $ssh_dir/authorized_keys has $others more key(s), without the limits of this one."
+  fi
+fi
+if ((${#set_aside[@]})); then
+  echo
+  echo "WARNING: $SVC_USER had these, and install.sh had not put them there: ${set_aside[*]}"
+  echo "They are in $aside now, where they do nothing. If you don't know where they come"
+  echo "from, somebody else has used the key: read them, delete it from $ssh_dir/authorized_keys"
+  echo "and run install.sh again with a new one."
 fi
 
 echo

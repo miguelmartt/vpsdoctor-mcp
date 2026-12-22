@@ -69,12 +69,12 @@ uptime="up $((uptime_s / 86400)) days, $((uptime_s % 86400 / 3600)) hours, $((up
 
 # --- disks ---
 disks="" root_pct=null
-while read -r size used pct inodes mount; do
-  if ! is_uint "$size" || ! is_uint "$used" || [[ ! -d $mount ]]; then continue; fi
+while read -r size used available pct inodes mount; do
+  if ! is_uint "$size" || ! is_uint "$used" || ! is_uint "$available" || [[ ! -d $mount ]]; then continue; fi
   pct=$(uint_or_null "${pct%\%}")
   [[ $mount == / ]] && root_pct=$pct
   disks+="{\"mount\":$(json_str "$mount"),\"size_mb\":$((size / 1024)),\"used_mb\":$((used / 1024)),"
-  disks+="\"used_pct\":$pct,\"inodes_used_pct\":$(uint_or_null "${inodes%\%}")},"
+  disks+="\"available_mb\":$((available / 1024)),\"used_pct\":$pct,\"inodes_used_pct\":$(uint_or_null "${inodes%\%}")},"
 done < <(local_disks)
 
 # --- TLS certificates: the date in the file itself, no certbot needed ---
@@ -87,7 +87,9 @@ for cert in ${TLS_CERTS:-/etc/letsencrypt/live/*/cert.pem}; do
   end=$(openssl x509 -enddate -noout -in "$cert" 2>/dev/null | cut -d= -f2)
   end=$([[ -n $end ]] && date -u -d "$end" +%s 2>/dev/null)
   if is_uint "$end"; then
-    certificates+="{\"name\":$(json_str "$name"),\"expiry\":\"$(date -u -d "@$end" +%Y-%m-%dT%H:%M:%SZ)\",\"days_left\":$(((end - now) / 86400))},"
+    # Rounded down, so that 0 is the last day and one that expired an hour ago has -1 left.
+    left=$((end - now)) && ((left < 0)) && left=$((left - 86399))
+    certificates+="{\"name\":$(json_str "$name"),\"expiry\":\"$(date -u -d "@$end" +%Y-%m-%dT%H:%M:%SZ)\",\"days_left\":$((left / 86400))},"
   else
     certificates+="{\"name\":$(json_str "$name"),\"expiry\":null,\"days_left\":null},"
   fi

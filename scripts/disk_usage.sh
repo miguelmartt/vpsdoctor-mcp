@@ -7,7 +7,7 @@ set -uo pipefail
 
 min_kb=102400 # 100 MB: anything smaller is not what fills a disk
 mounts=() complete=true
-while read -r _ _ _ _ mount; do
+while read -r _ _ _ _ _ mount; do
   [[ -d $mount ]] && mounts+=("$mount")
 done < <(local_disks)
 

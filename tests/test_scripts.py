@@ -16,7 +16,9 @@ BASH = (
     if os.name == "nt"
     else shutil.which("bash")
 )
-needs_bash = pytest.mark.skipif(not BASH, reason="needs bash")
+# The scripts are for servers: the bash of macOS is the 3.2, from 2007.
+VERSION = BASH and subprocess.check_output([BASH, "-c", "echo $BASH_VERSINFO"], text=True)
+needs_bash = pytest.mark.skipif(int(VERSION or 0) < 4, reason="needs bash 4 or later")
 
 
 def bash(command, **environment):
