@@ -45,7 +45,7 @@ from .models import (
     Updates,
     find_problems,
 )
-from .ssh_client import UPDATE_HINT, NoAnswerError, VpsError, VpsSSH
+from .ssh_client import NoAnswerError, VpsError, VpsSSH
 
 logger = logging.getLogger("vpsdoctor-mcp")
 
@@ -74,7 +74,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 class Approval(BaseModel):
     """The question the person sees in the clients that support elicitation."""
 
-    confirm: bool = Field(title="Yes, do it")
+    confirm: bool = Field(default=False, title="Yes, do it")
 
 
 @dataclass(frozen=True)
@@ -133,7 +133,13 @@ def build_server(servers: Mapping[str, Server]) -> MCPServer:
         try:
             return model.model_validate(answer)
         except ValidationError as exc:
-            raise ToolError(f"Can't understand the answer of the server. {UPDATE_HINT}") from exc
+            wrong = exc.errors(include_url=False)[0]
+            where = ".".join(str(part) for part in wrong["loc"])
+            raise ToolError(
+                f"Can't understand the answer of the server: {where}: {wrong['msg']}. If its "
+                "scripts are from another version, update the older side: `vpsdoctor-mcp check` "
+                "says which one it is."
+            ) from exc
 
     def listed(server: str, service: str) -> None:
         if service not in servers[server].services:
@@ -349,6 +355,8 @@ def build_server(servers: Mapping[str, Server]) -> MCPServer:
 
     def unban(server: ServerName, ip: str, jail: str) -> Action:
         try:
+            if "%" in ip:  # after it goes a network interface, and ipaddress takes any text there
+                raise ValueError
             address = str(ipaddress.ip_address(ip.strip()))
         except ValueError:
             raise ToolError(f"{ip!r} is not an IP address") from None
@@ -394,7 +402,7 @@ def build_server(servers: Mapping[str, Server]) -> MCPServer:
             "Unban an IP address",
             ToolAnnotations(
                 read_only_hint=False,
-                destructive_hint=False,
+                destructive_hint=True,  # it takes away a protection
                 idempotent_hint=True,
                 open_world_hint=False,
             ),

@@ -17,7 +17,7 @@ GOOD = (
 def test_without_settings_it_says_what_is_missing(monkeypatch, tmp_path):
     for variable in ("VPS_HOST", "VPS_USER", "VPS_SSH_KEY_PATH"):
         monkeypatch.delenv(variable, raising=False)
-    monkeypatch.setattr(cli, "load_dotenv", lambda path, encoding: None)
+    monkeypatch.setattr(cli, "dotenv_values", lambda path, encoding: {})
     with pytest.raises(SystemExit, match="Missing required environment variables: VPS_HOST"):
         cli.main([])
     with pytest.raises(SystemExit, match="there is no file"):
@@ -25,17 +25,27 @@ def test_without_settings_it_says_what_is_missing(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
-def test_env_file(monkeypatch, tmp_path, encoding):
-    for variable in ("VPS_HOST", "VPS_USER", "VPS_SSH_KEY_PATH"):
-        monkeypatch.setenv(variable, "")  # restored at the end, whatever load_dotenv writes
-        monkeypatch.delenv(variable)
-    settings = "VPS_HOST=from-file\nVPS_USER=u\nVPS_SSH_KEY_PATH=k\n"
-    (tmp_path / "web.env").write_text(settings, encoding=encoding)
+def test_env_file(monkeypatch, tmp_path, capsys, encoding):
+    file = tmp_path / "web.env"
+    file.write_text(
+        "VPS_HOST=from-file\nVPS_USER=u\nVPS_SSH_KEY_PATH='C:\\Users\\ana\\key'\n"
+        "VPS_READ_ONLY=true\nVPS_CONFIRM=person\nVPS_READONLY=true\n",
+        encoding=encoding,
+    )
+    for variable in ("VPS_HOST", "VPS_SSH_KEY_PATH"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("VPS_USER", "from-the-client")  # what the client says goes first
+    monkeypatch.setenv("VPS_READ_ONLY", "")  # but this is how many of them say "not set"
+    monkeypatch.setenv("VPS_CONFIRM", " ")
     seen = {}
     monkeypatch.setattr(cli, "check", lambda servers: seen.update(servers) or 0)
     with pytest.raises(SystemExit) as end:
-        cli.main(["--env-file", str(tmp_path / "web.env"), "check"])
-    assert end.value.code == 0 and list(seen) == ["from-file"]
+        cli.main(["--env-file", str(file), "check"])
+    assert end.value.code == 0
+    server = seen["from-file"]
+    assert (server.user, server.key_path) == ("from-the-client", "C:\\Users\\ana\\key")
+    assert (server.read_only, server.confirm) == (True, "person")
+    assert "VPS_READONLY is not one of the settings" in capsys.readouterr().err
 
 
 def test_an_env_file_in_utf_16(tmp_path):
@@ -62,10 +72,11 @@ def environment():
     return {**kept, "PYTHONPATH": source}
 
 
-def test_scripts_writes_the_ones_of_this_version(tmp_path, capsys):
-    folder = tmp_path / "out"
+def test_scripts_writes_the_ones_of_this_version(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / f"vpsdoctor-scripts-{__version__}"
     with pytest.raises(SystemExit) as end:
-        cli.main(["scripts", str(folder)])
+        cli.main(["scripts"])
     assert end.value.code == 0
     assert (folder / "VERSION").read_text().strip() == __version__
     for name in ("install.sh", "gate.sh", "snapshot.sh", "lib/common.sh", "allowed_services.conf"):
@@ -99,7 +110,8 @@ def test_check(sshd, capsys):
     "snapshot, open_shell, expected",
     [
         (GOOD, True, "this SSH key can run any command"),
-        ('{"services": {"nginx": "active"}}', False, "from version 0.2.1 or older"),
+        ('{"services": {"nginx": "active"}}', False, "from version 0.2.1 or older and this"),
+        (GOOD.replace(__version__, "99.0.0"), False, "update the program on this computer"),
         (GOOD.replace("nginx", "mariadb"), False, "nginx is not in /opt/vpsdoctor-mcp/allowed_"),
         (GOOD.replace("active", "not found"), False, "the server has no service called nginx"),
     ],
@@ -145,6 +157,19 @@ def test_check_adds_a_new_server_only_if_the_person_agrees(
         ]
     else:
         assert not known_hosts.exists()
+
+
+def test_check_only_adds_to_known_hosts(sshd, monkeypatch, tmp_path):
+    """PowerShell's >> writes UTF-16, and the README of 0.2.1 told people to use it."""
+    respond(sshd)
+    known_hosts = tmp_path / "utf16"
+    known_hosts.write_text(f"[127.0.0.1]:{sshd.port} ssh-ed25519 AAAA\n", encoding="utf-16")
+    before = known_hosts.read_bytes()
+    monkeypatch.setattr(sys, "stdin", Terminal("y\n"))
+    settings = Server(**{**vars(sshd.settings), "known_hosts": str(known_hosts)})
+    assert cli.check({"test": settings}) == 0
+    assert cli.check({"test": settings}) == 0  # it doesn't ask again
+    assert known_hosts.read_bytes().startswith(before)
 
 
 def test_check_does_not_add_anything_without_a_terminal(sshd, monkeypatch, tmp_path):

@@ -1,6 +1,6 @@
 import pytest
 
-from vpsdoctor_mcp.config import ConfigError, load_servers
+from vpsdoctor_mcp.config import SETTINGS, ConfigError, load_servers, not_settings
 
 ENV = {"VPS_HOST": "vps.example.com", "VPS_USER": "vpsdoctor-mcp", "VPS_SSH_KEY_PATH": "~/key"}
 
@@ -39,11 +39,55 @@ def test_an_empty_list_of_services_means_none():
     assert load(ALLOWED_SERVICES="").allowed_services == ()
 
 
+def test_an_empty_variable_does_not_undo_the_one_of_all_the_servers():
+    shared = {"VPS_READ_ONLY": "true", "VPS_CONFIRM": "person", "VPS_PORT": "2222"}
+    empty = {f"{name}_DB": " " for name in (*shared, "ALLOWED_SERVICES")}
+    env = {**ENV, "VPS_SERVERS": "db", "VPS_HOST_DB": "10.0.0.2", "ALLOWED_SERVICES": "nginx"}
+    db = load_servers({**env, **shared, **empty})["db"]
+    assert (db.read_only, db.confirm, db.port) == (True, "person", 2222)
+    assert db.allowed_services == ()  # but in a list it means none
+
+
+@pytest.mark.parametrize("host", ["root@vps", "vps:2222", "[::1]:2222", "ssh://vps", "a b"])
+def test_addresses_with_something_else(host):
+    with pytest.raises(ConfigError, match="VPS_HOST must be only the address"):
+        load(VPS_HOST=host)
+
+
+@pytest.mark.parametrize("host", ["2001:db8::1", "[2001:db8::1]"])
+def test_an_ipv6_address(host):
+    assert load(VPS_HOST=host).host == "2001:db8::1"
+
+
+def test_names_that_do_nothing():
+    """Whoever writes VPS_READONLY=true believes that the server is protected."""
+    env = {**ENV, "VPS_READONLY": "true", "VPS_CONFIRM_WEB": "person", "VPS_READ_ONLY_DB": "yes",
+           "ALLOWED_SERVICES_WEB": "nginx", "PATH": "/bin", "SSH_AUTH_SOCK": "x"}  # fmt: skip
+    assert not_settings(env, ["db"]) == ["ALLOWED_SERVICES_WEB", "VPS_CONFIRM_WEB", "VPS_READONLY"]
+
+
+def test_the_list_of_settings_has_the_ones_that_are_read():
+    class Environment(dict):
+        read = set()
+
+        def get(self, name, default=None):
+            self.read.add(name)
+            return super().get(name, default)
+
+        def __contains__(self, name):
+            self.read.add(name)
+            return super().__contains__(name)
+
+    load_servers(Environment(ENV))
+    assert Environment.read == set(SETTINGS)
+
+
 def test_it_says_everything_that_is_wrong_at_once():
     with pytest.raises(ConfigError) as error:
         load_servers(
             {"VPS_HOST": "root@vps", "VPS_PORT": "ssh", "COMMAND_TIMEOUT": "0", "VPS_CONFIRM": "no",
-             "VPS_READ_ONLY": "maybe", "SCRIPTS_DIR": "scripts", "ALLOWED_SERVICES": "nginx;id"}
+             "VPS_READ_ONLY": "maybe", "SCRIPTS_DIR": "scripts", "ALLOWED_SERVICES": "nginx;id",
+             "VPS_KNOWN_HOSTS": "C:\\Users\ana"}
         )  # fmt: skip
     for expected in (
         "Missing required environment variables: VPS_USER, VPS_SSH_KEY_PATH",
@@ -54,6 +98,7 @@ def test_it_says_everything_that_is_wrong_at_once():
         "VPS_READ_ONLY must be true or false",
         "SCRIPTS_DIR must be an absolute path",
         "ALLOWED_SERVICES has something that is not a service name: 'nginx;id'",
+        "VPS_KNOWN_HOSTS has a control character: in a file, write it without double quotes",
     ):
         assert expected in str(error.value)
 

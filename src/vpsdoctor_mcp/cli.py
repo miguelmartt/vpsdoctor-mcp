@@ -8,10 +8,11 @@ import sys
 from pathlib import Path
 
 import paramiko
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 from . import __version__
-from .config import ConfigError, Server, load_servers
+from .config import ConfigError, Server, load_servers, not_settings
+from .models import update_advice
 from .server import build_server
 from .ssh_client import UnknownHostError, VpsError, VpsSSH
 
@@ -27,7 +28,10 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     commands.add_parser("check", help="test the settings, the connection and the server's setup")
     scripts = commands.add_parser("scripts", help="write the scripts for the server in a folder")
-    scripts.add_argument("folder", nargs="?", default="vpsdoctor-scripts", help="%(default)s")
+    # With the version in the name, an old folder can't be taken for the new one, here or there.
+    scripts.add_argument(
+        "folder", nargs="?", default=f"vpsdoctor-scripts-{__version__}", help="%(default)s"
+    )
     arguments = parser.parse_args(argv)
 
     if arguments.command == "scripts":
@@ -39,13 +43,21 @@ def main(argv: list[str] | None = None) -> None:
     if arguments.env_file and not file.is_file():
         sys.exit(f"vpsdoctor-mcp: there is no file {file}")
     try:
-        load_dotenv(file, encoding="utf-8-sig")  # Windows likes to put a mark at the beginning
+        values = dotenv_values(
+            file, encoding="utf-8-sig"
+        )  # Windows may put a mark at the beginning
     except UnicodeDecodeError:
         sys.exit(f"vpsdoctor-mcp: {file} is not in UTF-8. Save it again with that encoding")
+    # The environment wins over the file, except when it is empty: many clients send "" for what is
+    # not set, and that must not hide a VPS_READ_ONLY=true.
+    settings = {name: value for name, value in values.items() if value is not None}
+    settings.update({n: v for n, v in os.environ.items() if v.strip() or n not in settings})
     try:
-        servers = load_servers()
+        servers = load_servers(settings)
     except ConfigError as exc:
         sys.exit(f"vpsdoctor-mcp: {exc}")
+    for name in not_settings(settings, servers):
+        print(f"vpsdoctor-mcp: {name} is not one of the settings: it does nothing", file=sys.stderr)
 
     # To stderr, which is where a client keeps the log of its servers: every change made.
     logging.basicConfig(
@@ -102,15 +114,11 @@ def check_server(server: Server) -> bool:
     ok(f"connected to {status.get('hostname') or server.host}")
 
     good = True
-    version = status.get("scripts_version")
-    if version == __version__:
-        ok(f"its scripts are from this version, {version}")
-    else:
+    if advice := update_advice(status.get("scripts_version")):
         good = False
-        print(
-            f"  FAILED  its scripts are from version {version or '0.2.1 or older'} and this is "
-            f"{__version__}. Run install.sh of this version on the server"
-        )
+        print(f"  FAILED  {advice}")
+    else:
+        ok(f"its scripts are from this version, {__version__}")
 
     # gate.sh has to be there: without it this key opens a shell.
     if ssh.execute("id", server.command_timeout)[0] == 0:
@@ -152,7 +160,7 @@ def trust(server: Server, key: paramiko.PKey) -> bool:
     """Shows the key of a server seen for the first time and adds it to known_hosts if the person
     recognises it.
     """
-    print(f"  This computer does not know {server.host} yet. Its key is:")
+    print(f"  This computer does not know {server.host} yet. The key it shows is:")
     print(f"      {key.fingerprint} ({key.get_name()})")
     print("  install.sh prints it at the end. On the server you can see it with:")
     print("      for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done")
@@ -163,12 +171,13 @@ def trust(server: Server, key: paramiko.PKey) -> bool:
         print("  FAILED  the key is not known, so there is no connection")
         return False
     name = server.host if server.port == 22 else f"[{server.host}]:{server.port}"
+    line = f"{name} {key.get_name()} {key.get_base64()}\n".encode()
     path = Path(server.known_hosts)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    if text and not text.endswith("\n"):
-        text += "\n"
-    with open(path, "w", encoding="utf-8", newline="\n") as file:
-        file.write(f"{text}{name} {key.get_name()} {key.get_base64()}\n")
-    os.chmod(path, 0o600)
+    path.touch(mode=0o600)
+    # What is already there stays as it is, whatever its encoding is.
+    if path.read_bytes()[-1:] not in (b"", b"\n"):
+        line = b"\n" + line
+    with open(path, "ab") as file:
+        file.write(line)
     return True

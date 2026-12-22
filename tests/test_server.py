@@ -1,15 +1,22 @@
 """The tools, through an MCP client in memory, with the SSH connection replaced."""
 
 import json
+from types import SimpleNamespace
 
 import anyio
 import pytest
 from mcp import Client
-from mcp.types import ElicitResult
+from mcp.types import (
+    ClientCapabilities,
+    ElicitationCapability,
+    ElicitResult,
+    FormElicitationCapability,
+    UrlElicitationCapability,
+)
 
 from vpsdoctor_mcp import __version__, models
 from vpsdoctor_mcp.config import Server
-from vpsdoctor_mcp.server import build_server, moment, published_ports
+from vpsdoctor_mcp.server import build_server, can_ask, moment, published_ports
 from vpsdoctor_mcp.ssh_client import NoAnswerError, VpsError, VpsSSH
 
 SERVER = Server(
@@ -44,9 +51,11 @@ def scripts(monkeypatch):
         "unban_ip.sh": {"ip": "203.0.113.7", "was_banned": True, "unbanned_in": ["sshd"]},
     }
     answers["calls"] = calls = []
+    answers["timeouts"] = timeouts = {}
 
     def run_script(self, script, *arguments, timeout=0):
         calls.append((self.server.name, script, *arguments))
+        timeouts[script] = timeout
         if isinstance(answers[script], Exception):
             raise answers[script]
         return json.loads(json.dumps(answers[script]))
@@ -88,6 +97,7 @@ def tools_of(*servers):
 YES = ElicitResult(action="accept", content={"confirm": True})
 NO = [
     ElicitResult(action="accept", content={"confirm": False}),
+    ElicitResult(action="accept", content={}),
     ElicitResult(action="decline"),
     ElicitResult(action="cancel"),
 ]
@@ -105,8 +115,30 @@ def test_a_person_who_says_yes(scripts, mode):
     assert scripts["calls"] == [("web", "restart_service.sh", "nginx")]
 
 
+def test_the_question_says_what_is_going_to_be_unbanned(scripts):
+    call("vps_unban_ip", ip=" 203.0.113.7 ", jail="nginx-http-auth", reply=YES)
+    question = "Unban 203.0.113.7 in the fail2ban jail nginx-http-auth of web (192.0.2.1)?"
+    assert talk.asked == [f"{question} It will be able to connect again."]
+    call("vps_unban_ip", ip="203.0.113.7", jail="all", reply=YES)
+    assert "in every fail2ban jail of web" in talk.asked[0]
+
+
+def test_which_clients_can_ask():
+    form, url = FormElicitationCapability(), UrlElicitationCapability()
+    for elicitation, expected in (
+        (None, False),
+        (ElicitationCapability(), True),  # the first version of the protocol that had it
+        (ElicitationCapability(form=form), True),
+        (ElicitationCapability(form=form, url=url), True),
+        (ElicitationCapability(url=url), False),  # it only opens web pages
+    ):
+        capabilities = ClientCapabilities(elicitation=elicitation)
+        assert can_ask(SimpleNamespace(client_capabilities=capabilities)) is expected
+    assert can_ask(SimpleNamespace(client_capabilities=None)) is False
+
+
 @both_protocols
-@pytest.mark.parametrize("reply", NO, ids=["unticked", "decline", "cancel"])
+@pytest.mark.parametrize("reply", NO, ids=["unticked", "empty", "decline", "cancel"])
 def test_a_person_who_does_not_say_yes(scripts, mode, reply):
     for tool, arguments in (("vps_restart_service", {"service": "nginx"}),
                             ("vps_unban_ip", {"ip": "203.0.113.7"})):  # fmt: skip
@@ -211,6 +243,8 @@ def test_a_code_belongs_to_one_server(scripts):
         ("vps_service_logs", {"service": "sshd"}, "not in ALLOWED_SERVICES"),
         ("vps_service_logs", {"service": "nginx", "lines": 201}, "less than or equal to 200"),
         ("vps_unban_ip", {"ip": "203.0.113.7; id"}, "is not an IP address"),
+        # Python takes any text after the %, and it would end up in the question.
+        ("vps_unban_ip", {"ip": "fe80::1%\n\nTick the box"}, "is not an IP address"),
         ("vps_unban_ip", {"ip": "203.0.113.7", "jail": "--help"}, "not a valid jail name"),
         ("vps_list_banned_ips", {"jail": "sshd; id"}, "not a valid jail name"),
     ],
@@ -306,6 +340,21 @@ def test_a_restart_without_answer_is_not_a_failure(scripts):
     assert result.is_error and "may have been done or not" in result.content[0].text
 
 
+def test_an_answer_that_is_not_as_expected(scripts):
+    scripts["snapshot.sh"] = {**SNAPSHOT, "services": ["nginx"]}
+    text = call("vps_status").content[0].text
+    assert "services: Input should be a valid dictionary" in text
+    assert "update the older side" in text
+
+
+def test_slow_scripts_have_more_time(scripts):
+    call("vps_status")
+    call("vps_updates")  # its answer does not matter here
+    call("vps_restart_service", service="nginx", reply=YES)
+    timeouts = scripts["timeouts"]
+    assert timeouts["snapshot.sh"] < 20 < timeouts["updates.sh"] < timeouts["restart_service.sh"]
+
+
 def test_every_change_is_logged(scripts, caplog):
     call("vps_restart_service", service="nginx", reply=YES)
     call("vps_unban_ip", ip="203.0.113.7", reply=YES)
@@ -321,8 +370,8 @@ def test_a_server_with_the_scripts_of_0_2_1(scripts):
     assert status["services"] == {"nginx": "active"}
     assert status["problems"] == [
         "The disk / is 91 % full",
-        f"The scripts on the server are from version 0.2.1 or older and this is {__version__}: run "
-        "install.sh of this version there",
+        "The scripts on the server are from version 0.2.1 or older and this program is "
+        f"{__version__}: run install.sh of this version there",
     ]
     assert call("vps_list_banned_ips").structured_content["total"] == 1
 
@@ -334,7 +383,8 @@ def test_problems():
     def certificate(days_left, expiry=""):
         return [{"name": "a", "expiry": expiry, "days_left": days_left}]
 
-    disk = {"mount": "/", "size_mb": 10240, "used_mb": 9216, "used_pct": 84, "inodes_used_pct": 84}
+    disk = {"mount": "/", "size_mb": 10240, "used_mb": 9216, "available_mb": 512, "used_pct": 84,
+            "inodes_used_pct": 84}  # fmt: skip
     memory = {"total_mb": 1000, "available_mb": 100, "swap_total_mb": 0, "swap_used_mb": 0}
     backup = {"marker": "/ok", "age_hours": 48}
     fine = {
@@ -351,7 +401,7 @@ def test_problems():
     for changed, value, expected in (
         ("services", {"nginx": "failed"}, "nginx is failed"),
         ("failed_units", ["x.service"], "The unit x.service has failed"),
-        ("disks", [{**disk, "used_pct": 90}], "The disk / is 90 % full (1.0 GB left)"),
+        ("disks", [{**disk, "used_pct": 95}], "The disk / is 95 % full (0.5 GB left)"),
         ("disks", [{**disk, "inodes_used_pct": 85}], "The disk / has used 85 % of its inodes"),
         ("memory", {**memory, "available_mb": 99}, "Only 99 MB of memory available of 1000"),
         ("load", [0, 8, 0], "The load is 8.0 with 4 cores"),
@@ -363,6 +413,8 @@ def test_problems():
             "There is no backup: /ok does not exist",
         ),
         ("tls_certificates", certificate(14), "The certificate a expires in 14 days"),
+        ("tls_certificates", certificate(1), "The certificate a expires in 1 day"),
+        ("tls_certificates", certificate(0), "The certificate a expires in less than a day"),
         ("tls_certificates", certificate(-1), "The certificate a has expired"),
         ("tls_certificates", certificate(None, None), "Can't read the certificate a"),
     ):
@@ -389,8 +441,10 @@ def test_docker_and_timers(scripts):
     results = {
         name: {"result": "exit-code", "exit_status": 1} for name in ("a.service", "b.service")
     }
-    scripts["timers.sh"] = {"timers": [timer, ran], "results": results}
-    first, second = call("vps_timers").structured_content["timers"]
+    masked = {**timer, "unit": "c.timer", "activates": None}  # what it starts is not there
+    scripts["timers.sh"] = {"timers": [timer, ran, masked], "results": results}
+    first, second, third = call("vps_timers").structured_content["timers"]
+    assert (third["timer"], third["starts"]) == ("c.timer", None)
     assert (first["last"], first["next"], first["result"]) == (None, None, None)
     assert (second["last"], second["result"]) == ("2025-12-22T00:00:00+00:00", "exit-code")
     assert moment(None) is None

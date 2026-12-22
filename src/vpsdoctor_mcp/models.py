@@ -4,6 +4,7 @@ The fields with a default are the ones the scripts of 0.2.1 did not send, so tha
 vps_list_banned_ips keep working with a server that has not been updated yet.
 """
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -29,6 +30,7 @@ class Disk(BaseModel):
     mount: str
     size_mb: int
     used_mb: int
+    available_mb: int = Field(description="Without what the disk keeps for root")
     used_pct: int | None
     inodes_used_pct: int | None
 
@@ -95,8 +97,8 @@ def find_problems(status: Status) -> list[str]:
     problems += [f"The unit {unit} has failed" for unit in status.failed_units]
     for disk in status.disks:
         if (disk.used_pct or 0) >= 85:
-            free = (disk.size_mb - disk.used_mb) / 1024
-            problems.append(f"The disk {disk.mount} is {disk.used_pct} % full ({free:.1f} GB left)")
+            left = f"{disk.available_mb / 1024:.1f} GB left"
+            problems.append(f"The disk {disk.mount} is {disk.used_pct} % full ({left})")
         if (disk.inodes_used_pct or 0) >= 85:
             problems.append(
                 f"The disk {disk.mount} has used {disk.inodes_used_pct} % of its inodes"
@@ -116,9 +118,10 @@ def find_problems(status: Status) -> list[str]:
         elif certificate.days_left < 0:
             problems.append(f"The certificate {certificate.name} has expired")
         elif certificate.days_left < 15:
-            problems.append(
-                f"The certificate {certificate.name} expires in {certificate.days_left} days"
+            when = {0: "less than a day", 1: "1 day"}.get(
+                certificate.days_left, f"{certificate.days_left} days"
             )
+            problems.append(f"The certificate {certificate.name} expires in {when}")
     if status.fail2ban == "stopped":
         problems.append("fail2ban is installed but it is not running")
     backup = status.last_backup
@@ -126,13 +129,26 @@ def find_problems(status: Status) -> list[str]:
         problems.append(f"There is no backup: {backup.marker} does not exist")
     elif backup and (backup.age_hours or 0) > backup.max_age_hours:
         problems.append(f"The last backup is {backup.age_hours} hours old")
-    if status.scripts_version != __version__:
-        version = status.scripts_version or "0.2.1 or older"
-        problems.append(
-            f"The scripts on the server are from version {version} and this is {__version__}: run "
-            "install.sh of this version there"
-        )
+    if advice := update_advice(status.scripts_version):
+        problems.append(advice)
     return problems
+
+
+def update_advice(scripts_version: str | None) -> str | None:
+    """What to update when the scripts on the server are not from this version."""
+
+    def numbers(version: str) -> list[int]:
+        return [int(number) for number in re.findall(r"\d+", version)]
+
+    if scripts_version == __version__:
+        return None
+    versions = (
+        f"The scripts on the server are from version {scripts_version or '0.2.1 or older'} and "
+        f"this program is {__version__}"
+    )
+    if scripts_version and numbers(scripts_version) > numbers(__version__):
+        return f"{versions}: update the program on this computer"
+    return f"{versions}: run install.sh of this version there"
 
 
 # --- the other read-only tools ----------------------------------------------------------------
@@ -243,7 +259,7 @@ class Docker(Answer):
 
 class Timer(BaseModel):
     timer: str
-    starts: str
+    starts: str | None = Field(description="Null when what it starts is not there or is masked")
     last: str | None
     next: str | None
     result: str | None = Field(description="How the unit ended the last time it ran")

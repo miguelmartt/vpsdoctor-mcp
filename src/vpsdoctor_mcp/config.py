@@ -2,7 +2,7 @@
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 # A systemd service (nginx, wg-quick@wg0) or a Docker container (docker:web). The scripts on the
@@ -10,6 +10,23 @@ from dataclasses import dataclass
 SERVICE_NAME = re.compile(r"(docker:)?[A-Za-z0-9][A-Za-z0-9_.@-]*")
 SERVER_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 SCRIPTS_DIR = re.compile(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
+
+# Every setting. All but the first can end in the name of a server.
+SETTINGS = (
+    "VPS_SERVERS",
+    "VPS_HOST",
+    "VPS_USER",
+    "VPS_SSH_KEY_PATH",
+    "VPS_PORT",
+    "VPS_KNOWN_HOSTS",
+    "VPS_READ_ONLY",
+    "VPS_CONFIRM",
+    "ALLOWED_SERVICES",
+    "READ_ONLY_SERVICES",
+    "SCRIPTS_DIR",
+    "SSH_CONNECT_TIMEOUT",
+    "COMMAND_TIMEOUT",
+)
 
 
 class ConfigError(RuntimeError):
@@ -59,15 +76,22 @@ class _Variables:
     def __init__(self, env: Mapping[str, str], suffix: str, problems: list[str]):
         self.env, self.suffix, self.problems = env, suffix, problems
 
-    def get(self, variable: str) -> tuple[str, str | None]:
-        """The name of the variable that applies and its value, None if it isn't there."""
+    def get(self, variable: str) -> tuple[str, str]:
+        """The name of the variable that applies and its value. An empty one is as if it wasn't
+        there: VPS_READ_ONLY_DB="" must not undo the VPS_READ_ONLY=true of all the servers.
+        """
         own = variable + self.suffix
-        key = own if own in self.env else variable
-        value = self.env.get(key)
-        return key, None if value is None else value.strip()
+        key = own if self.env.get(own, "").strip() else variable
+        return key, self.env.get(key, "").strip()
 
     def text(self, variable: str, default: str = "") -> str:
-        return self.get(variable)[1] or default  # empty is the same as not there
+        key, value = self.get(variable)
+        if re.search(r"[\x00-\x1f]", value):  # "C:\Users\ana" has a \a: a bell, for a .env file
+            self.problems.append(
+                f"{key} has a control character: in a file, write it without double quotes, "
+                f"because \\ means something else inside them: {value!r}"
+            )
+        return value or default
 
     def number(self, variable: str, default: int, maximum: int) -> int:
         key, value = self.get(variable)
@@ -87,10 +111,11 @@ class _Variables:
         return True
 
     def services(self, variable: str, default: tuple[str, ...]) -> tuple[str, ...]:
-        key, value = self.get(variable)
-        if value is None:
+        own = variable + self.suffix
+        key = own if own in self.env else variable
+        if key not in self.env:
             return default
-        names = split(value)  # empty is an answer here: no service at all
+        names = split(self.env[key])  # empty is an answer here: no service at all
         for name in names:
             if not SERVICE_NAME.fullmatch(name):
                 self.problems.append(f"{key} has something that is not a service name: {name!r}")
@@ -101,11 +126,10 @@ def split(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
-def load_servers(env: Mapping[str, str] | None = None) -> dict[str, Server]:
-    """The servers in the environment, by name. Raises ConfigError with everything that is wrong,
+def load_servers(env: Mapping[str, str]) -> dict[str, Server]:
+    """The servers in these variables, by name. Raises ConfigError with everything that is wrong,
     not only with the first problem.
     """
-    env = os.environ if env is None else env
     problems: list[str] = []
     names = split(env.get("VPS_SERVERS", ""))
     for name in names:
@@ -118,19 +142,32 @@ def load_servers(env: Mapping[str, str] | None = None) -> dict[str, Server]:
 
     servers = {}
     for name in names or ("",):
-        suffix = "_" + name.upper().replace("-", "_") if name else ""
-        server = _load_server(_Variables(env, suffix, problems), name)
+        server = _load_server(_Variables(env, _suffix(name), problems), name)
         servers[server.name] = server
     if problems:
-        raise ConfigError("\n".join(problems))
+        raise ConfigError("\n".join(dict.fromkeys(problems)))
     return servers
+
+
+def not_settings(env: Mapping[str, str], servers: Iterable[str]) -> list[str]:
+    """The variables that look like a setting and are none, like VPS_READONLY. Whoever wrote that
+    one believes that the server is protected.
+    """
+    suffixes = ["", *(_suffix(name) for name in servers)]
+    known = {setting + suffix for setting in SETTINGS for suffix in suffixes}
+    starts = ("VPS_", *(f"{setting}_" for setting in SETTINGS))
+    return sorted(name for name in env if name.startswith(starts) and name not in known)
+
+
+def _suffix(name: str) -> str:
+    return "_" + name.upper().replace("-", "_") if name else ""
 
 
 def _load_server(variables: _Variables, name: str) -> Server:
     problems = variables.problems
     host = variables.text("VPS_HOST").strip("[]")
     # Without this, a server whose address was forgotten would silently be one of the others.
-    if name and "VPS_HOST" + variables.suffix not in variables.env:
+    if name and not variables.env.get("VPS_HOST" + variables.suffix, "").strip():
         host = ""
     user, key_path = variables.text("VPS_USER"), variables.text("VPS_SSH_KEY_PATH")
     missing = [
@@ -144,8 +181,10 @@ def _load_server(variables: _Variables, name: str) -> Server:
     ]
     if missing:
         problems.append("Missing required environment variables: " + ", ".join(missing))
-    if re.search(r"[@/\s]", host):
-        problems.append(f"VPS_HOST must be only the address, without user or port: {host!r}")
+    if re.search(r"[@/\s\]]", host) or host.count(":") == 1:
+        problems.append(
+            f"VPS_HOST must be only the address, without user or port (VPS_PORT): {host!r}"
+        )
 
     scripts_dir = variables.text("SCRIPTS_DIR", Server.scripts_dir).rstrip("/")
     if not SCRIPTS_DIR.fullmatch(scripts_dir):

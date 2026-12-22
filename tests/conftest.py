@@ -2,6 +2,7 @@
 
 import socket
 import threading
+import time
 from contextlib import suppress
 
 import paramiko
@@ -46,7 +47,11 @@ class Transport(paramiko.Transport):
 
 
 class Sshd(paramiko.ServerInterface):
-    """Accepts one key. `handler(channel, command)` decides what each command answers."""
+    """Accepts one key. `handler(channel, command)` decides what each command answers, and it can
+    take some seconds to let the user in or to accept a command.
+    """
+
+    login_delay = command_delay = 0.0
 
     def __init__(self, folder):
         write_key(folder / "host_key")
@@ -91,6 +96,7 @@ class Sshd(paramiko.ServerInterface):
         return "publickey"
 
     def check_auth_publickey(self, username, key):
+        time.sleep(self.login_delay)
         good = username == "doctor" and key.get_base64() == self.public_key
         return paramiko.AUTH_SUCCESSFUL if good else paramiko.AUTH_FAILED
 
@@ -98,6 +104,8 @@ class Sshd(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED if kind == "session" else 1
 
     def check_channel_exec_request(self, channel, command):
+        time.sleep(self.command_delay)
+
         def run():
             channel.get_transport().accepted.wait(5)
             with suppress(paramiko.SSHException, OSError, EOFError):
