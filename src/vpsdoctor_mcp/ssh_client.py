@@ -1,139 +1,229 @@
-"""Thin SSH wrapper around paramiko.
+"""Runs the scripts of the scripts/ folder on the server, over SSH.
 
-The server never runs arbitrary commands on the VPS. It only ever invokes
-one of the vetted scripts under ``scripts_dir`` (see scripts/), as the
-dedicated restricted user created by scripts/install.sh, via ``sudo -n``.
-The sudoers rule installed by that script restricts that user to exactly
-those scripts — nothing else — so even a bug on the Python side can't
-reach outside that boundary.
+Nothing else can be run from here: a call is always "sudo -n <folder>/<script>.sh <arguments>". On
+the server the key is tied to gate.sh, which only lets those scripts through, and the sudo rule
+lists them one by one.
 """
 
-from __future__ import annotations
-
 import json
-import os
+import re
 import shlex
-from dataclasses import dataclass
+import socket
+import threading
+import time
+from typing import Any
 
 import paramiko
 
-from .config import Settings
+from . import __version__
+from .config import Server
+
+MAX_OUTPUT = 2_000_000  # bytes: more than any script prints
+MAX_CONNECTIONS = 4  # at once to one server; sshd starts to turn new ones down at ten
+
+UPDATE_HINT = (
+    f"The scripts on the server are older than this version ({__version__}). Copy the scripts "
+    "folder of this version to the server and run install.sh again; see Updating in the README."
+)
 
 
-class RemoteCommandError(RuntimeError):
-    """Raised when we can't reach the VPS, or a remote script exits
-    non-zero or returns unparseable output. Callers only need to catch
-    this one type — connection failures are wrapped into it too.
-    """
-
-    def __init__(self, message: str, stdout: str = "", stderr: str = ""):
-        super().__init__(message)
-        self.stdout = stdout
-        self.stderr = stderr
+class VpsError(RuntimeError):
+    """What went wrong with the server, in words a person can act on."""
 
 
-@dataclass
-class CommandResult:
-    exit_code: int
-    stdout: str
-    stderr: str
+class NoAnswerError(VpsError):
+    """The script was started and didn't answer in time: it may have done its job or not."""
+
+
+class UnknownHostError(VpsError):
+    """The server's key is not in known_hosts."""
+
+    def __init__(self, server: Server, key: paramiko.PKey):
+        super().__init__(
+            f"The key of {server.host} is not in {server.known_hosts}, so there is no way to know "
+            f"it is really your server. It says it is {key.fingerprint}. Run `vpsdoctor-mcp check` "
+            "on the computer where this runs to compare it and add it."
+        )
+        self.key = key
+
+
+class _RefuseUnknownHosts(paramiko.MissingHostKeyPolicy):
+    def __init__(self, server: Server):
+        self.server = server
+
+    def missing_host_key(
+        self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey
+    ) -> None:
+        raise UnknownHostError(self.server, key)
 
 
 class VpsSSH:
-    """Opens one SSH connection per call. Simple and safe for an MCP server
-    that receives calls sporadically (interactive tool use, not a hot loop).
-    """
+    """Opens a connection for each call. They come one by one, when somebody asks something."""
 
-    def __init__(self, settings: Settings):
-        self._settings = settings
+    def __init__(self, server: Server):
+        self.server = server
+        self._free = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def run_script(self, script: str, *arguments: str, timeout: float = 0) -> dict[str, Any]:
+        """Runs one script and returns the JSON object it prints. It waits COMMAND_TIMEOUT
+        seconds, or `timeout` if it is longer.
+        """
+        if not re.fullmatch(r"[a-z0-9_]+\.sh", script):
+            raise ValueError(f"invalid script name: {script!r}")
+        path = f"{self.server.scripts_dir}/{script}"
+        code, output, errors = self.execute(
+            shlex.join(["sudo", "-n", path, *arguments]),
+            max(timeout, self.server.command_timeout),
+        )
+        if code != 0:
+            raise VpsError(self._explain(script, code, errors or output))
+        try:
+            answer = json.loads(output)
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict):
+            raise VpsError(
+                f"{script} on {self.server.label} did not answer with JSON: {output[:300]!r}"
+            )
+        return answer
+
+    def execute(self, command: str, timeout: float) -> tuple[int, str, str]:
+        """Exit status, output and errors of a command."""
+        with self._free:
+            client = self._connect()
+            try:
+                return self._read(client, command, timeout)
+            except TimeoutError as exc:
+                raise NoAnswerError(
+                    f"{self.server.label} did not answer in {timeout:.0f} seconds"
+                ) from exc
+            except (paramiko.SSHException, OSError, EOFError) as exc:
+                raise NoAnswerError(
+                    f"The connection to {self.server.label} was cut before the script ended: {exc}"
+                ) from exc
+            finally:
+                client.close()
 
     def _connect(self) -> paramiko.SSHClient:
+        server = self.server
         client = paramiko.SSHClient()
-        # Refuse unknown hosts rather than silently trust-on-first-use.
-        # The host key has to already be pinned in a known_hosts file —
-        # either because you've SSHed into the VPS before, or via
-        # `ssh-keyscan -H <host> >> ~/.ssh/known_hosts` (see README).
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        client.load_system_host_keys()
-        user_known_hosts = os.path.expanduser("~/.ssh/known_hosts")
-        if os.path.exists(user_known_hosts):
-            client.load_host_keys(user_known_hosts)
-
-        client.connect(
-            hostname=self._settings.vps_host,
-            port=self._settings.vps_port,
-            username=self._settings.vps_user,
-            key_filename=self._settings.vps_ssh_key_path,
-            timeout=self._settings.ssh_connect_timeout,
-            allow_agent=False,
-            look_for_keys=False,
-        )
+        client.set_missing_host_key_policy(_RefuseUnknownHosts(server))
+        try:
+            client.load_system_host_keys(server.known_hosts)
+        except FileNotFoundError:
+            pass  # nothing known yet: the policy says what to do
+        except (OSError, ValueError, paramiko.SSHException) as exc:
+            raise VpsError(f"Can't read {server.known_hosts}: {exc}") from exc
+        try:
+            client.connect(
+                hostname=server.host,
+                port=server.port,
+                username=server.user,
+                key_filename=server.key_path,
+                timeout=server.connect_timeout,
+                banner_timeout=server.connect_timeout,
+                auth_timeout=server.connect_timeout,
+                allow_agent=False,
+                look_for_keys=False,
+            )
+        except Exception as exc:
+            client.close()
+            if isinstance(exc, VpsError):
+                raise
+            raise VpsError(self._explain_connection(exc)) from exc
         return client
 
-    def run_script(self, script_name: str, *args: str) -> CommandResult:
-        """Run ``sudo -n <scripts_dir>/<script_name> <args...>`` on the VPS.
+    def _read(
+        self, client: paramiko.SSHClient, command: str, timeout: float
+    ) -> tuple[int, str, str]:
+        # One deadline for everything. The timeout of a channel is only for each read, so a script
+        # that prints a little every now and then would never reach it.
+        deadline = time.monotonic() + timeout
 
-        ``script_name`` must be a bare filename (no path separators) — this
-        is enforced here as a second line of defense on top of the sudoers
-        allowlist on the server side. Any connection or protocol failure
-        (unreachable host, auth failure, timeout, unknown host key) is
-        wrapped into ``RemoteCommandError`` so callers have one error type
-        to handle instead of a grab-bag of paramiko/socket exceptions.
-        """
-        if "/" in script_name or ".." in script_name:
-            raise ValueError(f"invalid script name: {script_name!r}")
+        def left() -> float:
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError
+            return seconds
 
-        remote_path = f"{self._settings.scripts_dir}/{script_name}"
-        parts = ["sudo", "-n", remote_path, *args]
-        command = " ".join(shlex.quote(p) for p in parts)
+        transport = client.get_transport()
+        assert transport is not None
+        channel = transport.open_session(timeout=left())
+        channel.settimeout(left())
+        channel.exec_command(command)
 
-        try:
-            client = self._connect()
-        except paramiko.AuthenticationException as exc:
-            raise RemoteCommandError(
-                f"SSH authentication to {self._settings.vps_user}@"
-                f"{self._settings.vps_host} failed — check VPS_SSH_KEY_PATH "
-                f"and that the public key is in that user's authorized_keys."
-            ) from exc
-        except (paramiko.SSHException, OSError) as exc:
-            raise RemoteCommandError(
-                f"Could not connect to {self._settings.vps_host}:"
-                f"{self._settings.vps_port} as {self._settings.vps_user}: {exc}"
-            ) from exc
+        def read(receive: Any) -> str:
+            data = b""
+            while True:
+                channel.settimeout(left())
+                chunk = receive(65536)
+                if not chunk:
+                    return data.decode("utf-8", errors="replace")
+                data += chunk
+                if len(data) > MAX_OUTPUT:
+                    raise VpsError(f"{self.server.label} sent more than {MAX_OUTPUT} bytes")
 
-        try:
-            try:
-                stdin, stdout, stderr = client.exec_command(
-                    command, timeout=self._settings.command_timeout
-                )
-                exit_code = stdout.channel.recv_exit_status()
-                out = stdout.read().decode("utf-8", errors="replace")
-                err = stderr.read().decode("utf-8", errors="replace")
-            except (paramiko.SSHException, OSError) as exc:
-                raise RemoteCommandError(f"SSH command failed: {exc}") from exc
-        finally:
-            client.close()
+        output, errors = read(channel.recv), read(channel.recv_stderr)
+        while not channel.exit_status_ready():
+            left()
+            time.sleep(0.02)
+        code = channel.recv_exit_status()
+        if code == -1:
+            raise EOFError("there is no exit status, so it may have been killed")
+        return code, output, errors
 
-        return CommandResult(exit_code=exit_code, stdout=out, stderr=err)
-
-    def run_script_json(self, script_name: str, *args: str) -> dict:
-        """Like ``run_script`` but parses stdout as JSON.
-
-        All scripts in scripts/ are expected to print a single JSON object
-        on success, so MCP tools can hand it straight back to the model.
-        """
-        result = self.run_script(script_name, *args)
-        if result.exit_code != 0:
-            raise RemoteCommandError(
-                f"{script_name} exited with status {result.exit_code}",
-                stdout=result.stdout,
-                stderr=result.stderr,
+    def _explain_connection(self, exc: Exception) -> str:
+        server = self.server
+        if isinstance(exc, paramiko.BadHostKeyException):
+            return (
+                f"The key of {server.host} has changed: it is {exc.key.fingerprint} and "
+                f"{server.known_hosts} has {exc.expected_key.fingerprint}. If you have not "
+                "reinstalled the server, somebody may be in the middle of the connection. If you "
+                "have, delete the old line and run `vpsdoctor-mcp check`."
             )
+        if isinstance(exc, FileNotFoundError):
+            return f"There is no SSH key in {server.key_path} (VPS_SSH_KEY_PATH)"
+        if isinstance(exc, PermissionError):
+            return f"Can't read the SSH key {server.key_path} (VPS_SSH_KEY_PATH): {exc.strerror}"
+        if isinstance(exc, paramiko.PasswordRequiredException):
+            return (
+                f"The SSH key {server.key_path} has a passphrase and there is nobody here to type "
+                "it. Create a key only for this, without one: it can't do anything but run the "
+                "scripts."
+            )
+        if isinstance(exc, paramiko.AuthenticationException):
+            return (
+                f"{server.host} does not accept the SSH key {server.key_path} for the user "
+                f"{server.user}: authentication failed. Check that install.sh was run with the "
+                ".pub file of that key, and that AllowUsers in the configuration of sshd, if it "
+                f"is there, includes {server.user}."
+            )
+        if isinstance(exc, socket.gaierror):
+            return f"The address {server.host} (VPS_HOST) does not exist, or there is no network"
+        if isinstance(exc, TimeoutError):
+            return (
+                f"{server.host} did not answer on port {server.port} in "
+                f"{server.connect_timeout} seconds. Is it on? Does a firewall block this computer?"
+            )
+        return f"Can't connect to {server.host} on port {server.port}: {exc}"
+
+    def _explain(self, script: str, code: int, errors: str) -> str:
+        """The error of a script. The ones of this version print it as JSON."""
+        lines = errors.strip().splitlines()
         try:
-            return json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            raise RemoteCommandError(
-                f"{script_name} did not return valid JSON: {exc}",
-                stdout=result.stdout,
-                stderr=result.stderr,
-            ) from exc
+            answer = json.loads(lines[-1])
+            message = str(answer["error"]).strip()
+        except (IndexError, KeyError, TypeError, ValueError):
+            answer, message = {}, ""
+        if "is not installed on this server" in message:
+            return UPDATE_HINT
+        if message:
+            log = [str(line) for line in answer.get("log") or []]
+            return "\n".join([message, *(["Last lines of its log:"] if log else []), *log])
+        # Without JSON, the one who complains is sudo: the rule doesn't have that script, or the
+        # script isn't there. A server with the scripts of 0.2.1 says this about the new ones.
+        text = errors.strip()[-500:]
+        if re.search(r"(password|authentication) is required|command not found|not allowed", text):
+            return f"{UPDATE_HINT} (sudo says: {text})"
+        where = f"{script} failed on {self.server.label} with exit status {code}"
+        return f"{where}: {text or 'no message'}"

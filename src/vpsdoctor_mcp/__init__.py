@@ -1,3 +1,3 @@
-"""vpsdoctor-mcp — MCP server for self-hosted Linux VPS monitoring and control."""
+"""vpsdoctor-mcp: look after a Linux VPS over SSH from any MCP client."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
