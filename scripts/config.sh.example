@@ -1,7 +1,14 @@
-# Copy this to config.sh (same directory) on the VPS and edit as needed.
-# It is sourced by snapshot.sh. Not required — everything here is optional.
+# Optional settings for the scripts in this folder. Copy this file to config.sh on the server and
+# uncomment what you need. The scripts run it as root, so it must belong to root.
 
-# Path whose modification time is reported as "age of last backup" in the
-# status snapshot. Point it at whatever your backup job touches on success
-# (a marker file, the last archive, etc.). Leave commented out to skip.
+# The file your backup job writes or touches when it ends well. vps_status says how old it is, and
+# warns when it is missing or older than these hours (48 if you don't set them).
 # BACKUP_MARKER_PATH="/var/backups/.last-backup-ok"
+# BACKUP_MAX_AGE_HOURS=48
+
+# Certificates to watch, if they are not only the ones from Let's Encrypt. Wildcards work.
+# TLS_CERTS="/etc/letsencrypt/live/*/cert.pem /etc/ssl/example/*.crt"
+
+# Log files of your services, besides the journal, as "service=/path". The service must be listed in
+# allowed_services.conf.
+# SERVICE_LOG_FILES="myapp=/var/log/myapp/error.log worker=/srv/worker/worker.log"

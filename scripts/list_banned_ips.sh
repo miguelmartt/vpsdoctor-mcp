@@ -1,34 +1,21 @@
-#!/usr/bin/env bash
-# List IPs currently banned in a fail2ban jail.
-# Usage: list_banned_ips.sh [jail]   (jail defaults to sshd)
-set -euo pipefail
+#!/bin/bash -p
+# The IP addresses banned right now in one fail2ban jail, or in all of them.
+# Usage: list_banned_ips.sh [jail|all]   (jail defaults to sshd)
+set -uo pipefail
+# shellcheck source=scripts/lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
+max=500 # addresses printed per jail; "total" always counts them all
 jail="${1:-sshd}"
+read_jail "$jail"
 
-if [[ ! "$jail" =~ ^[A-Za-z0-9_-]+$ ]]; then
-    echo '{"ok":false,"error":"invalid jail name"}' >&2
-    exit 1
-fi
-
-status=$(fail2ban-client status "$jail" 2>&1) || {
-    esc=${status//\"/\\\"}
-    printf '{"ok":false,"jail":"%s","error":"%s"}\n' "$jail" "$esc" >&2
-    exit 1
-}
-
-# Not awk -F: — an IPv6 address contains colons itself, which would shred
-# a "Banned IP list: 2001:db8::1 2001:db8::2" line across fields. Strip
-# everything up to the label instead, keeping the rest of the line intact.
-ip_line=$(sed -n 's/^.*[Bb]anned IP list:[[:space:]]*//p' <<< "$status")
-read -ra ips <<< "$ip_line"
-
-ips_json="["
-first=1
-for ip in "${ips[@]}"; do
-    [[ $first -eq 0 ]] && ips_json+=","
-    ips_json+="\"$ip\""
-    first=0
+total=0 all_ips="" by_jail=""
+for target in "${targets[@]}"; do
+  read -ra ips < <(banned_ips "$target")
+  total=$((total + ${#ips[@]}))
+  list=""
+  for ip in "${ips[@]:0:max}"; do list+="$(json_str "$ip"),"; done
+  all_ips+="$list"
+  by_jail+="$(json_str "$target"):[${list%,}],"
 done
-ips_json+="]"
-
-printf '{"ok":true,"jail":"%s","banned_ips":%s}\n' "$jail" "$ips_json"
+printf '{"ok":true,"jail":"%s","total":%d,"banned_ips":[%s],"by_jail":{%s}}\n' "$jail" "$total" "${all_ips%,}" "${by_jail%,}"

@@ -1,26 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
 [project]
 name = "vpsdoctor-mcp"
-version = "0.2.1"
-description = "MCP server to monitor and control a self-hosted Linux VPS (status, service restarts, fail2ban) from any MCP-compatible AI client."
+dynamic = ["version"]
+description = "MCP server to look after a Linux VPS over SSH: status, logs, updates, attacks, and restarts that a person confirms."
 readme = "README.md"
-license = { text = "MIT" }
-authors = [{ name = "VerticeDev", url = "https://verticedev.es" }]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "VerticeDev" }]
 requires-python = ">=3.10"
 keywords = ["mcp", "devops", "vps", "self-hosted", "linux", "ssh", "monitoring", "ai-agent"]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Topic :: System :: Systems Administration",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: System :: Monitoring",
+    "Topic :: System :: Systems Administration",
+    "Typing :: Typed",
 ]
 dependencies = [
-    "mcp[cli]>=1.20,<2",
-    "paramiko>=3.4,<4",
+    # The confirmation of every change rests on how the SDK fills in the parameters of a tool, so
+    # only the versions that have gone through the tests get in. Raise the limit after running them.
+    "mcp>=2.3,<2.4",
+    "paramiko>=5.1,<6",
     "python-dotenv>=1.0,<2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0,<9", "ruff>=0.6,<1"]
+dev = ["mypy>=2.4,<3", "pytest>=9,<10", "ruff>=0.17.6,<0.18"]
+
+[project.scripts]
+vpsdoctor-mcp = "vpsdoctor_mcp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/miguelmartt/vpsdoctor-mcp"
+Changelog = "https://github.com/miguelmartt/vpsdoctor-mcp/blob/main/CHANGELOG.md"
+Issues = "https://github.com/miguelmartt/vpsdoctor-mcp/issues"
+
+[tool.hatch.version]
+path = "src/vpsdoctor_mcp/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vpsdoctor_mcp"]
+
+# `vpsdoctor-mcp scripts` writes them, so nobody has to clone the repository to get them.
+[tool.hatch.build.targets.wheel.force-include]
+scripts = "vpsdoctor_mcp/scripts"
+
+[tool.uv]
+# uv.lock never takes a version published less than two weeks ago.
+exclude-newer = "14 days"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+files = ["src"]
+strict = true
+disallow_subclassing_any = false # paramiko has no types
+
+[[tool.mypy.overrides]]
+module = "paramiko.*"
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100
@@ -28,17 +78,3 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
-
-[project.urls]
-Homepage = "https://github.com/miguelmartt/vpsdoctor-mcp"
-Issues = "https://github.com/miguelmartt/vpsdoctor-mcp/issues"
-
-[project.scripts]
-vpsdoctor-mcp = "vpsdoctor_mcp.server:main"
-
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/vpsdoctor_mcp"]
