@@ -54,6 +54,16 @@ class Vps:
         self.name = f"vpsdoctor-test-{uuid.uuid4().hex[:8]}"
         options = "--privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock -p 127.0.0.1::22"
         docker("run", "-d", "--rm", "--name", self.name, *options.split(), image)
+        try:
+            self._prepare(folder)
+        except BaseException:
+            self.delete()
+            raise
+
+    def delete(self) -> None:
+        docker("rm", "-f", self.name, check=False)
+
+    def _prepare(self, folder: Path) -> None:
         for _ in range(240):
             if self.run("systemctl is-system-running", check=False).strip() in (
                 "running",
@@ -135,9 +145,9 @@ def image() -> str:
     return tag
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def new_vps(image, tmp_path_factory):
-    """Makes clean servers, and deletes them at the end."""
+    """Makes clean servers, and deletes them when the test ends."""
     servers = []
 
     def make() -> Vps:
@@ -146,13 +156,16 @@ def new_vps(image, tmp_path_factory):
 
     yield make
     for server in servers:
-        docker("rm", "-f", server.name, check=False)
+        server.delete()
 
 
 @pytest.fixture(scope="session")
-def vps(new_vps) -> Vps:
-    """One server with everything installed, as the README says."""
-    server = new_vps()
-    server.run("cat > /root/key.pub", stdin=server.public_key.encode())
-    server.install("--public-key-file", "/root/key.pub")
-    return server
+def vps(image, tmp_path_factory):
+    """One server for the rest of the tests, with everything installed as the README says."""
+    server = Vps(image, tmp_path_factory.mktemp("vps"))
+    try:
+        server.run("cat > /root/key.pub", stdin=server.public_key.encode())
+        server.install("--public-key-file", "/root/key.pub")
+        yield server
+    finally:
+        server.delete()
