@@ -105,7 +105,8 @@ def test_restart_asks_the_person(vps):
     done = vps.call("vps_restart_service", answer=True, service="nginx")
     assert (done["status"], done["state"]) == ("done", "active")
     assert vps.run(started) != before
-    assert "restart nginx: active" in vps.run("journalctl -t vpsdoctor-mcp -o cat")
+    log = vps.run("journalctl --sync && journalctl -t vpsdoctor-mcp -o cat")
+    assert "restart nginx: active" in log
 
 
 def test_restart_takes_two_calls_when_nobody_can_be_asked(vps):
@@ -132,6 +133,29 @@ def test_a_broken_configuration_is_not_restarted(vps):
         assert vps.run("systemctl is-active nginx").strip() == "active"
     finally:
         vps.run("cp /root/nginx.conf /etc/nginx/nginx.conf")
+
+
+def test_a_service_that_does_not_come_back_says_why(vps):
+    """Also when the journal is late, like on a server with too much work."""
+    vps.run(
+        r"""
+        printf '%s\n' 'journald=$(systemctl show -p MainPID --value systemd-journald)' \
+          'systemd-run --quiet --no-block sh -c "sleep 4; kill -CONT $journald"' \
+          'kill -STOP $journald' 'echo no space left on device' 'exit 1' > /usr/local/bin/breaks.sh
+        mkdir -p /etc/systemd/system/nginx.service.d && cd /etc/systemd/system/nginx.service.d
+        printf '[Service]\nExecStartPre=/bin/sh /usr/local/bin/breaks.sh\n' > breaks.conf
+        systemctl daemon-reload
+        """
+    )
+    try:
+        vps.call("vps_restart_service", answer=True, service="nginx")
+        assert "nginx is failed after the restart" in vps.error
+        assert "no space left on device" in vps.error.split("Last lines of its log:")[1]
+    finally:
+        vps.run(
+            "rm -r /etc/systemd/system/nginx.service.d /usr/local/bin/breaks.sh"
+            " && systemctl daemon-reload && systemctl reset-failed nginx && systemctl start nginx"
+        )
 
 
 def test_the_server_has_the_last_word_on_what_restarts(vps):
@@ -195,6 +219,7 @@ def test_ssh_activity(vps):
     forged = "Accepted publickey for root from 203.0.113.9 port 1 ssh2"
     vps.run(f"runuser -u nobody -- logger -t sshd '{forged}'")
     vps.run(f"runuser -u nobody -- systemd-cat -t sshd echo '{forged}'")
+    vps.run("journalctl --sync")
 
     activity = vps.call("vps_ssh_activity")
 

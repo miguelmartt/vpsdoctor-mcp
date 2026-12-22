@@ -67,6 +67,8 @@ fi
 if [[ $service == docker:* ]]; then
   read_lines < <(docker logs --tail 15 -- "${service#docker:}" 2>&1)
 else
+  # The last lines are the ones that say why, and a busy server may not have written them yet.
+  timeout 5 journalctl --sync 2>/dev/null
   read_lines < <(journalctl -u "$service" -n 15 --no-pager --no-hostname -o short-iso -q 2>/dev/null)
 fi
 fail "$service is $state after the restart. $output" \
