@@ -441,10 +441,10 @@ def test_docker_and_timers(scripts):
     results = {
         name: {"result": "exit-code", "exit_status": 1} for name in ("a.service", "b.service")
     }
-    masked = {**timer, "unit": "c.timer", "activates": None}  # what it starts is not there
-    scripts["timers.sh"] = {"timers": [timer, ran, masked], "results": results}
-    first, second, third = call("vps_timers").structured_content["timers"]
-    assert (third["timer"], third["starts"]) == ("c.timer", None)
+    masked = [{**timer, "activates": nothing} for nothing in ("", None)]  # old and new systemd
+    scripts["timers.sh"] = {"timers": [timer, ran, *masked], "results": results}
+    first, second, *rest = call("vps_timers").structured_content["timers"]
+    assert [item["starts"] for item in rest] == [None, None]
     assert (first["last"], first["next"], first["result"]) == (None, None, None)
     assert (second["last"], second["result"]) == ("2025-12-22T00:00:00+00:00", "exit-code")
     assert moment(None) is None

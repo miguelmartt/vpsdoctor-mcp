@@ -110,30 +110,44 @@ if [[ ($SVC_USER == vpsdoctor-mcp || $comment == vpsdoctor-mcp) && $home == */"$
   # ~/.bashrc before, and sh reads nothing. "*" is a password that nothing matches.
   dedicated=true
   usermod --shell /bin/sh --password '*' "$SVC_USER"
-  # Its home belongs to root, so nothing in it changes but with this installer.
+  # Its home belongs to root and only has the keys, so nothing in it changes but with this installer.
+  # Up to 0.2.1 the key could run commands as this user, and leave there something to come back, like
+  # a second file of keys or variables that sshd loads. Scheduled jobs and running programs stop too.
   [[ ! -L $home ]] || die "$home is a symbolic link, and it has to be a folder"
   mkdir -p "$home"
   chown root:root "$home" && chmod 755 "$home"
-  # Up to 0.2.1 the key could run commands as this user. Whatever it may have left to come back, like
-  # a second file of keys, stops here, and so do the links that would make root write somewhere else.
-  pkill -KILL -u "$SVC_USER" 2>/dev/null || true
-  chown -hR root:root "$home"
   put_aside() {
     [[ -n ${aside:-} ]] || aside=$(mktemp -d "$home/set-aside-XXXXXX")
     mv "$1" "$aside/"
     set_aside+=("${1##*/}")
   }
-  if [[ -L $ssh_dir || (-e $ssh_dir && ! -d $ssh_dir) ]]; then put_aside "$ssh_dir"; fi
-  install -d -m 755 "$ssh_dir"
-  shopt -s nullglob dotglob
-  for file in "$ssh_dir"/*; do
-    if [[ -L $file || ! -f $file || ! ${file##*/} =~ ^(authorized_keys|id_ed25519(\.pub)?)$ ]]; then put_aside "$file"; fi
-  done
-  shopt -u nullglob dotglob
   if crontab -l -u "$SVC_USER" >"$work/crontab" 2>/dev/null; then
     put_aside "$work/crontab"
     crontab -r -u "$SVC_USER"
   fi
+  for job in $(atq 2>/dev/null | awk -v user="$SVC_USER" '$NF == user {print $1}'); do
+    at -c "$job" >"$work/at-job-$job" && put_aside "$work/at-job-$job"
+    atrm "$job"
+  done
+  loginctl disable-linger "$SVC_USER" 2>/dev/null || rm -f "/var/lib/systemd/linger/$SVC_USER"
+  pkill -KILL -u "$SVC_USER" 2>/dev/null || true
+  chown -hR root:root "$home"
+  shopt -s nullglob dotglob
+  for file in "$home"/*; do
+    name=${file##*/}
+    if [[ $name == set-aside-* || ($name == .ssh && -d $file && ! -L $file) ]]; then continue; fi
+    # Two things that nobody has put there: Ubuntu's .cache, and the copy of /etc/skel of a new user.
+    if [[ $name == .cache || (-f $file && ! -L $file && -f /etc/skel/$name && $(sha256sum <"$file") == "$(sha256sum <"/etc/skel/$name")") ]]; then
+      rm -rf "$file"
+    else
+      put_aside "$file"
+    fi
+  done
+  install -d -m 755 "$ssh_dir"
+  for file in "$ssh_dir"/*; do
+    if [[ -L $file || ! -f $file || ! ${file##*/} =~ ^(authorized_keys|id_ed25519(\.pub)?)$ ]]; then put_aside "$file"; fi
+  done
+  shopt -u nullglob dotglob
 else
   dedicated=false
   echo "    It was already on this server, so its files stay as they are. An account only for this is safer"

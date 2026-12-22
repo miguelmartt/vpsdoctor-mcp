@@ -19,11 +19,12 @@ program and also the scripts on the server: the README explains how, under
   that change.
 - **The SSH key only runs the scripts.** Until now it could run any command as
   its user, and even rewrite its own `authorized_keys`. If you used that key
-  for something else, give that its own. `install.sh` also stops whatever the
-  old key could have left in that account to come back (other keys, start-up
-  files, a crontab, running processes) and says what it has found. If somebody
-  else may have had the key, delete it from `authorized_keys` and install a new
-  one.
+  for something else, give that its own.
+- **`install.sh` undoes what the old key could have left behind to come back.**
+  In the home folder of its user only the keys stay, all of them tied to the
+  scripts. Anything else goes to a `set-aside-…` folder, scheduled jobs
+  included, and the installer says what it has moved. If somebody else may have
+  had the key, delete it from `authorized_keys` and install a new one.
 - **The `sudo` rule lists the scripts one by one.** It used to cover any `.sh`
   file in the folder. If you added one of your own, put it next to `install.sh`
   and run it again; the installer warns about the ones left out.

@@ -221,8 +221,19 @@ def test_the_other_reads(vps):
         "server": "vps", "installed": False, "running": False, "containers": [],
     }  # fmt: skip
 
-    timers = vps.call("vps_timers")["timers"]
-    assert "systemd-tmpfiles-clean.timer" in [timer["timer"] for timer in timers]
+    # A masked timer that another unit names: systemd lists it, and says that it starts null.
+    vps.run(
+        r"""
+        cd /usr/lib/systemd/system
+        printf '[Service]\nExecStart=/bin/true\n' | tee one.service > two.service
+        printf '[Timer]\nOnCalendar=daily\n' > one.timer
+        printf '[Unit]\nAfter=one.timer\n[Timer]\nOnCalendar=daily\n' > two.timer
+        systemctl daemon-reload && systemctl mask one.timer && systemctl start two.timer
+        """
+    )
+    timers = {timer["timer"]: timer["starts"] for timer in vps.call("vps_timers")["timers"]}
+    assert "systemd-tmpfiles-clean.timer" in timers
+    assert (timers["one.timer"], timers["two.timer"]) == (None, "two.service")
 
 
 def test_open_ports(vps):
@@ -269,6 +280,16 @@ def test_check(vps, tmp_path):
     assert code == 1
     assert "the server has no service called mariadb" in output
     assert "redis is not in /opt/vpsdoctor-mcp/allowed_services.conf" in output
+
+
+def test_any_key_of_the_server_will_do(vps, tmp_path):
+    """known_hosts may have only one of them, and the server has to be asked for that one."""
+    kinds = vps.run("cat /etc/ssh/ssh_host_{rsa,ecdsa,ed25519}_key.pub").splitlines()
+    for line in kinds:
+        kind, key = line.split()[:2]
+        known_hosts = tmp_path / kind
+        known_hosts.write_text(f"[127.0.0.1]:{vps.server.port} {kind} {key}\n")
+        assert vps.ssh("id", known_hosts=str(known_hosts))[0] == 126, kind
 
 
 def test_started_by_a_client(vps):

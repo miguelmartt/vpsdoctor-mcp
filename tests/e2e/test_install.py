@@ -205,11 +205,15 @@ def test_updating_takes_away_what_the_old_key_could_leave(new_vps, tmp_path):
         f"""
         cd /home/vpsdoctor-mcp
         echo 'echo PLANTED' > .bashrc
+        echo 'LD_PRELOAD=/tmp/planted.so' > .pam_environment
+        mkdir -p .config/systemd/user .cache /var/lib/systemd/linger
+        touch .config/systemd/user/planted.service /var/lib/systemd/linger/vpsdoctor-mcp
         echo '{by_hand_public}' >> .ssh/authorized_keys
         echo 'environment="A=1" {hidden_public}' >> .ssh/authorized_keys
         echo '{hidden_public}' > .ssh/authorized_keys2
         ln -s /etc/shadow .ssh/authorized_keys.new
         echo '@daily id' | crontab -u vpsdoctor-mcp -
+        echo id | runuser -u vpsdoctor-mcp -- at noon tomorrow
         chown -hR vpsdoctor-mcp: .
         systemd-run --uid=vpsdoctor-mcp sleep 600
         """
@@ -219,17 +223,22 @@ def test_updating_takes_away_what_the_old_key_could_leave(new_vps, tmp_path):
 
     output = vps.install()
 
-    assert "had these, and install.sh had not put them there: authorized_keys" in output
-    assert "crontab" in output
+    found = "crontab at-job-1 .bashrc .config .pam_environment authorized_keys.new authorized_keys2"
+    said = re.search(r"had these, and install.sh had not put them there: (.*)", output)[1]
+    assert sorted(said.split()) == sorted(found.split())
     assert "had 2 key(s) that install.sh had not put there" in output
+    left = vps.run("ls -A /home/vpsdoctor-mcp /home/vpsdoctor-mcp/.ssh").split()
+    left = [name for name in left if not name.startswith(("set-aside-", "/"))]
+    assert left == [".ssh", "authorized_keys", "id_ed25519.pub"]
     for key in (vps.server.key_path, by_hand):  # a key somebody added by hand still works
-        code, answer, _ = vps.ssh(STATUS, key_path=key)
-        assert code == 0 and answer.startswith("{"), answer[:80]
+        code, answer, errors = vps.ssh(STATUS, key_path=key)
+        assert (code, answer[:1], errors) == (0, "{", "")
         assert vps.ssh("id", key_path=key)[:2] == (126, "")
     with pytest.raises(VpsError, match="authentication failed"):
         vps.ssh("id", key_path=hidden)
     vps.run("grep -q ^root: /etc/shadow && ! grep -q gate.sh /etc/shadow")
-    vps.run("! pgrep -u vpsdoctor-mcp && ! crontab -l -u vpsdoctor-mcp")
+    vps.run('! pgrep -u vpsdoctor-mcp && ! crontab -l -u vpsdoctor-mcp && test -z "$(atq)"')
+    vps.run("! test -e /var/lib/systemd/linger/vpsdoctor-mcp")
     assert "WARNING" not in vps.install()
 
 

@@ -244,7 +244,7 @@ def build_server(servers: Mapping[str, Server]) -> MCPServer:
         timers = [
             {
                 "timer": item["unit"],
-                "starts": item["activates"],
+                "starts": item["activates"] or None,  # "" in older versions of systemd
                 "last": (last := moment(item["last"])),
                 "next": moment(item["next"]),
                 "result": results.get(item["activates"], {}).get("result") if last else None,
