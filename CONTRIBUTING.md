@@ -42,4 +42,4 @@ gh workflow run publish.yml --ref vX.Y.Z
 
 ## Reporting security issues
 
-If it can be abused, don't write the details in an issue: open one that only says you have found something, and we will agree on a private way to talk about it. Never include real addresses, server names or credentials, in reports or in tests.
+If it can be abused, please report it privately: **Security → Report a vulnerability** on this repository. Don't write the details in a public issue. Never include real addresses, server names or credentials, in reports or in tests.
